@@ -6,20 +6,22 @@ const places = require('./services/placesService');
 const scraper = require('./services/scraperService');
 const llm = require('./services/llmService');
 const mailer = require('./services/mailerService');
+const { isScrapableWebsite, checkPlace, skipLogLine, hasContact } = require('./services/leadFilters');
 
 const app = express();
 app.use(express.json({ limit: '1mb' }));
 app.use(express.static(path.join(__dirname, 'public')));
 
 const PORT = Number(process.env.PORT || 3000);
-const HOST = '0.0.0.0'; // required for Render/Railway/containers; use 127.0.0.1 to restrict to this machine
-const MAX_LEADS_PER_QUERY = Number(process.env.MAX_LEADS_PER_QUERY || 20);
+const HOST = '0.0.0.0'; // required for Render/Railway/containers
+const MAX_LEADS_PER_RUN = Number(process.env.MAX_LEADS_PER_RUN || 10);
+const MAX_PAGES_PER_QUERY = Number(process.env.MAX_PAGES_PER_QUERY || 3);
 const LLM_GAP_MS = 1500; // gentle pacing for free-tier LLM rate limits
-const LEAD_STATUSES = ['new', 'enriched', 'drafted', 'approved', 'sent', 'failed', 'replied', 'skipped'];
+const LEAD_STATUSES = ['new', 'enriched', 'drafted', 'approved', 'sent', 'failed', 'replied', 'skipped', 'no_contact'];
 
 const logs = {};
-// campaignId -> { stopRequested: boolean } for each in-progress discovery run
-const activeRuns = new Map();
+const activeRuns = new Map(); // campaignId -> { stopRequested }
+const cursors = new Map();    // campaignId -> { queries, queryIndex, started, pageToken, pagesFetched, pending }
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 function log(cid, msg) {
@@ -43,6 +45,11 @@ const getCampaign = (id) => campaignOut(db.prepare('SELECT * FROM campaigns WHER
 const getLead = (id) => db.prepare('SELECT * FROM leads WHERE id = ?').get(id);
 const getLeadByPlace = (cid, placeId) =>
     db.prepare('SELECT * FROM leads WHERE campaign_id = ? AND place_id = ?').get(cid, placeId);
+
+const insertLead = db.prepare(`
+  INSERT OR IGNORE INTO leads
+    (campaign_id, place_id, name, address, website, phone, whatsapp_phone, rating, review_count, status)
+  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'new')`);
 
 // ---------- Campaigns ----------
 app.get('/api/campaigns', (req, res) => {
@@ -112,20 +119,37 @@ app.put('/api/campaigns/:id/icp', (req, res) => {
     res.json(getCampaign(c.id));
 });
 
-// ---------- Discovery ----------
-app.post('/api/campaigns/:id/discover', (req, res) => {
+// ---------- Discovery: start a fresh batch, or resume for "Find more" ----------
+function newCursor(queries) {
+    return { queries: [...queries], queryIndex: 0, started: false, pageToken: null, pagesFetched: 0, pending: [] };
+}
+
+function startRun(req, res, mode) {
     const c = getCampaign(req.params.id);
     if (!c) return res.status(404).json({ error: 'Campaign not found' });
     if (activeRuns.has(c.id)) return res.status(409).json({ error: 'Discovery is already running for this campaign' });
 
-    const queries = (Array.isArray(req.body?.queries) && req.body.queries.length ? req.body.queries : c.queries) || [];
-    if (!queries.length) return res.status(400).json({ error: 'No search queries. Generate or add an ICP first.' });
+    let cursor;
+    if (mode === 'more') {
+        cursor = cursors.get(c.id);
+        if (!cursor || cursor.queryIndex >= cursor.queries.length) {
+            return res.status(400).json({ error: 'Nothing more to fetch. Click Run all queries to start over.' });
+        }
+    } else {
+        const queries = Array.isArray(req.body?.queries) && req.body.queries.length ? req.body.queries.map(String) : c.queries;
+        if (!queries || !queries.length) return res.status(400).json({ error: 'No search queries. Generate or add an ICP first.' });
+        cursor = newCursor(queries);
+        cursors.set(c.id, cursor);
+    }
 
     const run = { stopRequested: false };
     activeRuns.set(c.id, run);
-    res.status(202).json({ started: true, queries });
-    runDiscovery(c, queries, run); // cleans up activeRuns in its own finally block
-});
+    res.status(202).json({ started: true, mode, queries: cursor.queries });
+    runDiscovery(c, cursor, run);
+}
+
+app.post('/api/campaigns/:id/discover', (req, res) => startRun(req, res, 'fresh'));
+app.post('/api/campaigns/:id/discover/more', (req, res) => startRun(req, res, 'more'));
 
 app.post('/api/campaigns/:id/discovery/stop', (req, res) => {
     const id = Number(req.params.id);
@@ -140,19 +164,36 @@ app.post('/api/campaigns/:id/discovery/stop', (req, res) => {
 
 app.get('/api/campaigns/:id/logs', (req, res) => {
     const id = Number(req.params.id);
-    res.json({ running: activeRuns.has(id), lines: logs[id] || [] });
+    const cursor = cursors.get(id);
+    const running = activeRuns.has(id);
+    res.json({
+        running,
+        hasRun: !!cursor,
+        canFindMore: !running && !!cursor && cursor.queryIndex < cursor.queries.length,
+        maxLeadsPerRun: MAX_LEADS_PER_RUN,
+        lines: logs[id] || [],
+    });
 });
 
-async function runDiscovery(c, queries, run) {
+async function runDiscovery(c, cursor, run) {
     try {
-        for (const q of queries) {
-            if (run.stopRequested) break;
-            await discoverQuery(c, q, run);
+        const batch = await collectBatch(c, cursor, run, MAX_LEADS_PER_RUN);
+
+        if (!run.stopRequested) {
+            log(c.id, `Batch ready: ${batch.length} lead(s). Enriching and drafting…`);
+            for (const row of batch) {
+                if (run.stopRequested) break;
+                await processLead(c, row, run);
+            }
         }
-        log(
-            c.id,
-            run.stopRequested ? 'Discovery stopped by user. Saved progress is intact.' : 'Discovery run complete.'
-        );
+
+        if (run.stopRequested) {
+            log(c.id, 'Discovery stopped by user. Saved progress is intact.');
+        } else if (cursor.queryIndex < cursor.queries.length) {
+            log(c.id, `Batch complete (${batch.length} lead(s)). Click Find more for the next batch.`);
+        } else {
+            log(c.id, 'All queries exhausted. Discovery run complete.');
+        }
     } catch (e) {
         log(c.id, `Pipeline error: ${e.message}. Saved progress is intact.`);
     } finally {
@@ -160,79 +201,121 @@ async function runDiscovery(c, queries, run) {
     }
 }
 
-async function discoverQuery(c, query, run) {
-    log(c.id, `Searching Google Places: "${query}"`);
-    let found;
-    try {
-        found = await places.searchPlaces(
-            query,
-            2,
-            (m) => log(c.id, m),
-            () => run.stopRequested
-        );
-    } catch (e) {
-        log(c.id, `Search failed: ${e.message}`);
-        return;
-    }
-
-    // Save results even if a stop was requested, so no search effort is lost.
-    const insert = db.prepare(`
-    INSERT OR IGNORE INTO leads
-      (campaign_id, place_id, name, address, website, phone, whatsapp_phone, rating, review_count, status)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'new')`);
-    let added = 0;
-    for (const p of found) {
-        const phone = scraper.toE164(p);
-        const r = insert.run(
-            c.id,
-            p.place_id,
-            p.name,
-            p.address,
-            p.website,
-            phone,
-            phone ? phone.replace(/\D/g, '') : null,
-            p.rating,
-            p.review_count
-        );
-        if (r.changes) added++;
-    }
-    log(c.id, `${found.length} places found, ${added} new, ${found.length - added} duplicates skipped.`);
-    if (run.stopRequested) return;
-
-    // Process every lead still waiting for enrichment or a draft, including ones
-    // left over from an earlier stopped run.
-    const hasIcp = c.icp ? 1 : 0;
-    const pending = db
-        .prepare(
-            `SELECT * FROM leads
-       WHERE campaign_id = ?
-         AND (status = 'new' OR (status = 'enriched' AND email_body IS NULL AND ${hasIcp} = 1))
-       ORDER BY id LIMIT ?`
-        )
-        .all(c.id, MAX_LEADS_PER_QUERY);
-
-    for (const lead of pending) {
-        if (run.stopRequested) break;
-        await processLead(c, lead, run);
-    }
+// Leads saved earlier but never enriched or drafted (for example, after a stop).
+function leftoverLeads(c, limit) {
+    const draftClause = c.icp ? "OR (status = 'enriched' AND email_body IS NULL)" : '';
+    return db
+        .prepare(`SELECT * FROM leads WHERE campaign_id = ? AND (status = 'new' ${draftClause}) ORDER BY id LIMIT ?`)
+        .all(c.id, limit);
 }
 
-async function processLead(c, lead, run) {
-    let row = lead;
+// Collects up to `limit` leads for this run: leftovers first, then new valid places.
+// Stops fetching as soon as the batch is full.
+async function collectBatch(c, cursor, run, limit) {
+    const batch = leftoverLeads(c, limit);
+    const stats = { saved: 0, dupes: 0, skipped: 0 };
+
+    while (batch.length < limit && cursor.queryIndex < cursor.queries.length) {
+        if (run.stopRequested) break;
+        const q = cursor.queries[cursor.queryIndex];
+
+        // 1) Work through places already fetched from the last page.
+        if (cursor.pending.length) {
+            const row = saveIfValid(c, q, cursor.pending.shift(), stats);
+            if (row) batch.push(row);
+            continue;
+        }
+
+        // 2) Current query has no more pages: move to the next query.
+        if (cursor.started && !cursor.pageToken) {
+            log(c.id, `Finished query "${q}".`);
+            cursor.queryIndex++;
+            cursor.started = false;
+            cursor.pagesFetched = 0;
+            continue;
+        }
+
+        // 3) Fetch the next page.
+        if (!cursor.started) log(c.id, `Searching Google Places: "${q}"`);
+        try {
+            const { places: found, nextPageToken } = await places.searchPage(q, cursor.pageToken);
+            cursor.started = true;
+            cursor.pagesFetched++;
+            cursor.pending = found;
+            cursor.pageToken = nextPageToken && cursor.pagesFetched < MAX_PAGES_PER_QUERY ? nextPageToken : null;
+            log(c.id, `Page ${cursor.pagesFetched}: ${found.length} place(s) returned.`);
+        } catch (e) {
+            log(c.id, `Search failed for "${q}": ${e.message}`);
+            cursor.queryIndex++;
+            cursor.started = false;
+            cursor.pagesFetched = 0;
+            cursor.pageToken = null;
+            cursor.pending = [];
+        }
+    }
+
+    log(
+        c.id,
+        `Collected ${batch.length}/${limit} lead(s) this run. ${stats.saved} new saved, ${stats.skipped} filtered out, ${stats.dupes} duplicate(s).`
+    );
+    return batch;
+}
+
+// Applies the duplicate and quality filters, then saves. Returns the saved row or null.
+function saveIfValid(c, query, place, stats) {
+    if (getLeadByPlace(c.id, place.place_id)) {
+        stats.dupes++;
+        return null;
+    }
+    const check = checkPlace(place, { region: c.region, query });
+    if (!check.ok) {
+        log(c.id, skipLogLine(place, check.reason));
+        stats.skipped++;
+        return null;
+    }
+    const phone = scraper.toE164(place);
+    const r = insertLead.run(
+        c.id,
+        place.place_id,
+        place.name,
+        place.address,
+        place.website,
+        phone,
+        phone ? phone.replace(/\D/g, '') : null,
+        place.rating,
+        place.review_count
+    );
+    if (!r.changes) {
+        stats.dupes++;
+        return null;
+    }
+    stats.saved++;
+    return getLead(r.lastInsertRowid);
+}
+
+async function processLead(c, row, run) {
     try {
+        // Step 1: enrich (website, emails, summary). Stop is checked before each network step.
         if (row.status === 'new') {
             if (run.stopRequested) return;
+
             let website = row.website;
+            if (website && !isScrapableWebsite(website)) {
+                log(c.id, `Not scraping ${row.name}: ${website} is a social or map link`);
+                website = null;
+            }
             if (!website) {
                 if (run.stopRequested) return;
-                website = await scraper.findWebsiteViaSearch(row.name, row.address);
+                const found = await scraper.findWebsiteViaSearch(row.name, row.address);
+                if (found && isScrapableWebsite(found)) website = found;
             }
+
             if (run.stopRequested) return;
             let site = { summary: '', emails: [] };
             if (website) site = await scraper.enrichWebsite(website);
 
             db.prepare(`UPDATE leads SET website=?, emails=?, summary=?, status='enriched' WHERE id=?`).run(
-                website || null,
+                website || row.website || null,
                 JSON.stringify(site.emails),
                 site.summary,
                 row.id
@@ -241,6 +324,15 @@ async function processLead(c, lead, run) {
             row = getLead(row.id);
         }
 
+        // Step 2: contact gate. No email and no phone means no LLM call.
+        if (run.stopRequested) return;
+        if (!hasContact(leadOut(row))) {
+            db.prepare(`UPDATE leads SET status='no_contact' WHERE id=?`).run(row.id);
+            log(c.id, `Skipped drafting for ${row.name} (no email or phone)`);
+            return;
+        }
+
+        // Step 3: draft (only if an ICP exists and no draft yet).
         if (run.stopRequested) return;
         if (!c.icp || row.email_body) return;
 
@@ -350,6 +442,7 @@ app.get('/api/config', (req, res) => {
         placesConfigured: !!(process.env.GOOGLE_MAPS_API_KEY || process.env.GOOGLE_PLACES_API_KEY),
         smtpConfigured: !!process.env.SMTP_HOST,
         serperConfigured: Object.keys(process.env).some((k) => /^SERPER_API_KEY(_\d+)?$/.test(k) && process.env[k]),
+        maxLeadsPerRun: MAX_LEADS_PER_RUN,
     });
 });
 

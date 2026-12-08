@@ -192,21 +192,7 @@ Return JSON with exactly these keys:
 }
 
 async function draftOutreach({ icp, campaign, lead, siteSummary }) {
-    const system = `You write short, human, personalized B2B outreach. Respond ONLY with a valid JSON object with keys emailSubject, emailBody, whatsappMessage.
-Rules: never invent facts about the prospect that are not in the provided text. Avoid spam words (free, guarantee, act now, limited offer, winner, click here, urgent). No placeholders like [Name]. Sign off with the product name only.`;
-
-    const user = `Our product: ${campaign.name} (${campaign.product_url})
-Outbound goal: ${campaign.goal}
-ICP: ${JSON.stringify(icp)}
-
-Prospect: ${lead.name}, ${lead.address || ''}
-Prospect website summary:
-${siteSummary || '(no website text available; reference only the business name, category and location)'}
-
-Constraints:
-- emailSubject: under 7 words, curiosity-driven, natural.
-- emailBody: under 110 words. Reference one specific detail from the prospect's website. State the value in one sentence. End with one low-friction question.
-- whatsappMessage: under 50 words, conversational, no links.`;
+    const { system, user } = require('./outreachPrompt').buildDraftPrompt({ icp, campaign, lead, siteSummary });
 
     const r = await completeJSON(system, user);
     return {

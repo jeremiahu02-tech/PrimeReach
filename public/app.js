@@ -4,8 +4,12 @@ const esc = (s) =>
 
 let campaigns = [];
 let cur = null;
-let runningNow = false;   // server-confirmed state for the selected campaign
+let runningNow = false;
 let prevRunning = false;
+let canFindMoreNow = false;
+let hasRunNow = false;
+let leadFilter = 'all';   // 'all' | 'contact'
+let leadCache = [];
 
 async function api(path, opts = {}) {
     const res = await fetch(path, {
@@ -79,6 +83,9 @@ function selectCampaign(id) {
     if (cur) $('#campaignSelect').value = cur.id;
     prevRunning = false;
     runningNow = false;
+    canFindMoreNow = false;
+    hasRunNow = false;
+    leadCache = [];
     renderCampaign();
     renderQueries();
     loadActiveTab();
@@ -111,7 +118,7 @@ function renderQueries() {
             .map((q, i) => `<div class="chip"><span>${esc(q)}</span><button data-q="${i}">Run</button></div>`)
             .join('');
         list.querySelectorAll('button[data-q]').forEach((b) => {
-            b.onclick = () => startDiscovery([qs[b.dataset.q]]);
+            b.onclick = () => startDiscovery('fresh', [qs[b.dataset.q]]);
         });
     }
     setRunning(runningNow);
@@ -123,12 +130,24 @@ function setRunning(on) {
     const hasQueries = !!(cur && cur.queries && cur.queries.length);
     $('#btnRunAll').disabled = on || !hasQueries;
     $('#stopDiscoveryBtn').disabled = !on;
+    $('#findMoreBtn').disabled = on || !canFindMoreNow;
     document.querySelectorAll('button[data-q]').forEach((b) => (b.disabled = on));
+    updateRunSummary();
+}
+
+function updateRunSummary() {
+    const el = $('#runSummary');
+    if (runningNow) el.textContent = 'Discovery is running…';
+    else if (!hasRunNow) el.textContent = 'Run a batch to start collecting leads.';
+    else if (canFindMoreNow) el.textContent = 'Batch finished. Click Find more for the next batch.';
+    else el.textContent = 'All queries exhausted. Run all queries to start over.';
 }
 
 $('#campaignSelect').onchange = (e) => selectCampaign(e.target.value);
 $('#btnNewCampaign').onclick = () => {
     cur = null;
+    canFindMoreNow = false;
+    hasRunNow = false;
     setRunning(false);
     renderCampaign();
     renderQueries();
@@ -181,32 +200,46 @@ $('#btnSaveIcp').onclick = () =>
             },
         });
         cur = updated;
+        const i = campaigns.findIndex((c) => c.id === updated.id);
+        if (i > -1) campaigns[i] = updated;
         renderCampaign();
         renderQueries();
     }, 'ICP and queries saved');
 
-// ---------- Lead Finder ----------
-async function startDiscovery(queries) {
+// ---------- Lead Finder: start, stop, find more ----------
+// mode 'fresh' starts from query 1 and page 1. 'more' resumes from the server's saved cursor.
+async function startDiscovery(mode, queries) {
     if (!cur) return;
     setRunning(true); // optimistic; pollLogs corrects this from the server
     await run(async () => {
-        await api(`/api/campaigns/${cur.id}/discover`, { method: 'POST', body: { queries } });
-        toast(`Discovery started for ${queries.length} queue(s)`);
+        const body = mode === 'fresh' ? { queries } : undefined;
+        const endpoint = mode === 'more' ? 'discover/more' : 'discover';
+        await api(`/api/campaigns/${cur.id}/${endpoint}`, { method: 'POST', body });
+        toast(mode === 'more' ? 'Finding the next batch…' : `Discovery started for ${queries.length} queue(s)`);
     });
     pollLogs();
 }
 
-$('#btnRunAll').onclick = () => cur && startDiscovery(cur.queries);
+$('#btnRunAll').onclick = () => cur && startDiscovery('fresh', cur.queries);
+$('#findMoreBtn').onclick = () => cur && startDiscovery('more');
 
 $('#stopDiscoveryBtn').onclick = async () => {
     if (!cur) return;
     $('#stopDiscoveryBtn').disabled = true;
+    appendLocalLog('Stopping discovery after current step...');
     await run(async () => {
         await api(`/api/campaigns/${cur.id}/discovery/stop`, { method: 'POST' });
         toast('Stopping after the current step…');
     });
     pollLogs();
 };
+
+// Shows a line in Live progress immediately, before the server confirms.
+function appendLocalLog(line) {
+    const pre = $('#logs');
+    pre.textContent += (pre.textContent ? '\n' : '') + `[${new Date().toLocaleTimeString()}] ${line}`;
+    pre.scrollTop = pre.scrollHeight;
+}
 
 async function pollLogs() {
     if (!cur) return;
@@ -218,32 +251,64 @@ async function pollLogs() {
     const nearBottom = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 20;
     pre.textContent = r.lines.join('\n');
     if (nearBottom) pre.scrollTop = pre.scrollHeight;
+    $('#logCount').textContent = `${r.lines.length} line${r.lines.length === 1 ? '' : 's'}`;
 
+    hasRunNow = r.hasRun;
+    canFindMoreNow = r.canFindMore;
     setRunning(r.running);
+
     // Refresh leads while a run is active, and once more when it ends.
     if ((r.running || prevRunning) && activeTab() === 'finder') loadLeads();
     prevRunning = r.running;
 }
 
-async function loadLeads() {
-    if (!cur) return;
-    const leads = await api(`/api/leads?campaign=${cur.id}`);
+// ---------- Leads table with contact filter ----------
+function statusCell(status) {
+    const label = status === 'no_contact' ? 'no contact' : status;
+    return `<span class="status ${esc(status)}">${esc(label)}</span>`;
+}
+
+function renderLeadRows() {
+    const hasContactRow = (l) => l.emails.length > 0 || !!l.phone;
+    const rows = leadFilter === 'contact' ? leadCache.filter(hasContactRow) : leadCache;
+
+    $('#leadCount').textContent = leadFilter === 'contact' ? `${rows.length} of ${leadCache.length}` : `${leadCache.length}`;
+
     $('#leadRows').innerHTML =
-        leads
+        rows
             .map((l) => {
+                const muted = l.status === 'no_contact' || l.status === 'skipped' ? ' is-muted' : '';
                 const web = l.website
                     ? `<a href="${esc(l.website)}" target="_blank" rel="noopener">${esc(l.website.replace(/^https?:\/\//, '').slice(0, 30))}</a>`
                     : '—';
-                return `<tr>
+                return `<tr class="${muted.trim()}">
           <td><strong>${esc(l.name)}</strong><br><span class="hint">${esc(l.address)}</span></td>
           <td>${web}</td>
           <td>${l.emails.length ? esc(l.emails[0]) : '—'}</td>
           <td>${esc(l.phone || '—')}</td>
-          <td><span class="status ${esc(l.status)}">${esc(l.status)}</span></td>
+          <td>${statusCell(l.status)}</td>
         </tr>`;
             })
-            .join('') || '<tr><td colspan="5" class="hint">No leads yet.</td></tr>';
+            .join('') ||
+        `<tr><td colspan="5" class="hint">${leadFilter === 'contact' ? 'No leads with a contact yet.' : 'No leads yet.'}</td></tr>`;
 }
+
+async function loadLeads() {
+    if (!cur) return;
+    const campaignAtStart = cur.id;
+    const leads = await api(`/api/leads?campaign=${campaignAtStart}`).catch(() => null);
+    if (!leads || !cur || cur.id !== campaignAtStart) return;
+    leadCache = leads;
+    renderLeadRows();
+}
+
+document.querySelectorAll('.segmented .seg').forEach((b) => {
+    b.onclick = () => {
+        leadFilter = b.dataset.filter;
+        document.querySelectorAll('.segmented .seg').forEach((x) => x.classList.toggle('active', x === b));
+        renderLeadRows();
+    };
+});
 
 setInterval(() => {
     if (cur) pollLogs();
@@ -319,9 +384,9 @@ async function queueAction(id, action, btn) {
 async function loadStats() {
     if (!cur) return;
     const s = await api(`/api/campaigns/${cur.id}/stats`);
-    const order = ['new', 'enriched', 'drafted', 'approved', 'sent', 'failed', 'replied', 'skipped'];
+    const order = ['new', 'enriched', 'drafted', 'approved', 'sent', 'failed', 'replied', 'skipped', 'no_contact'];
     $('#statCards').innerHTML = order
-        .map((k) => `<div class="stat"><div class="n">${s.byStatus[k] || 0}</div><div class="l">${k}</div></div>`)
+        .map((k) => `<div class="stat"><div class="n">${s.byStatus[k] || 0}</div><div class="l">${k.replace('_', ' ')}</div></div>`)
         .join('');
     $('#historyRows').innerHTML =
         s.history

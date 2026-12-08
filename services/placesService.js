@@ -36,43 +36,36 @@ function normalize(p) {
     };
 }
 
-async function searchPlaces(textQuery, maxPages = 2, onLog = () => { }, shouldStop = () => false) {
+// Fetches exactly ONE page of results. The caller owns pagination, so it can
+// stop between pages and resume later from the returned nextPageToken.
+// Returns { places, nextPageToken } where nextPageToken is null on the last page.
+async function searchPage(textQuery, pageToken = null) {
     const apiKey = getPlacesKey();
     if (!apiKey) throw new Error('Set GOOGLE_MAPS_API_KEY (or GOOGLE_PLACES_API_KEY) in .env');
 
-    const results = [];
-    let pageToken;
-
-    for (let page = 0; page < maxPages; page++) {
-        // Check before every request, including the next page after a token wait.
-        if (shouldStop()) {
-            onLog('Stop requested. Skipping remaining result pages.');
-            break;
-        }
-
-        const body = { textQuery, pageSize: 20 };
-        if (pageToken) body.pageToken = pageToken;
-
-        try {
-            const { data } = await axios.post('https://places.googleapis.com/v1/places:searchText', body, {
-                headers: {
-                    'Content-Type': 'application/json',
-                    'X-Goog-Api-Key': apiKey,
-                    'X-Goog-FieldMask': FIELD_MASK,
-                },
-                timeout: 15000,
-            });
-            (data.places || []).forEach((p) => results.push(normalize(p)));
-            pageToken = data.nextPageToken;
-            if (!pageToken) break;
-            onLog(`Page ${page + 1} returned ${data.places?.length || 0} places. Fetching next page…`);
-            await sleep(2000); // nextPageToken takes a moment to become valid
-        } catch (e) {
-            const msg = e.response?.data?.error?.message || e.message;
-            throw new Error(`Places API: ${String(msg).split(apiKey).join('***')}`);
-        }
+    const body = { textQuery, pageSize: 20 };
+    if (pageToken) {
+        body.pageToken = pageToken;
+        await sleep(2000); // Google needs a moment before a nextPageToken becomes valid
     }
-    return results;
+
+    try {
+        const { data } = await axios.post('https://places.googleapis.com/v1/places:searchText', body, {
+            headers: {
+                'Content-Type': 'application/json',
+                'X-Goog-Api-Key': apiKey,
+                'X-Goog-FieldMask': FIELD_MASK,
+            },
+            timeout: 15000,
+        });
+        return {
+            places: (data.places || []).map(normalize),
+            nextPageToken: data.nextPageToken || null,
+        };
+    } catch (e) {
+        const msg = e.response?.data?.error?.message || e.message;
+        throw new Error(`Places API: ${String(msg).split(apiKey).join('***')}`);
+    }
 }
 
-module.exports = { searchPlaces, hasPlacesKey };
+module.exports = { searchPage, hasPlacesKey, getPlacesKey };

@@ -1,13 +1,11 @@
 <!DOCTYPE html>
 <html lang="en">
-
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>PrimeReach</title>
   <link rel="stylesheet" href="styles.css" />
 </head>
-
 <body>
   <header class="topbar">
     <div class="brand">Prime<span>Reach</span></div>
@@ -33,8 +31,8 @@
           <label>Product name <input id="cName" /></label>
           <label>Product URL <input id="cUrl" placeholder="https://" /></label>
           <label>Short description <textarea id="cDesc" rows="3"></textarea></label>
-          <label>Target region <input id="cRegion" placeholder="Lagos, Nigeria" /></label>
-          <label>Outbound goal <input id="cGoal" placeholder="Sell SaaS acquisition" /></label>
+          <label>Target region <input id="cRegion" placeholder="Ibadan, Nigeria" /></label>
+          <label>Outbound goal <input id="cGoal" placeholder="Sell shop management software" /></label>
           <div class="row">
             <button id="btnSaveCampaign" class="primary">Save campaign</button>
             <button id="btnNewCampaign">New</button>
@@ -55,25 +53,45 @@
 
     <!-- Lead Finder -->
     <section id="tab-finder" class="tab hidden">
-      <div class="card">
-        <div class="row between">
-          <h3>Search queries</h3>
-          <div class="row">
+      <div class="card finder-bar">
+        <div class="row between wrap">
+          <div>
+            <h3>Search queries</h3>
+            <div id="runSummary" class="hint">Run a batch to start collecting leads.</div>
+          </div>
+          <div class="row wrap">
             <button id="stopDiscoveryBtn" class="danger" disabled>Stop</button>
+            <button id="findMoreBtn" disabled>Find more</button>
             <button id="btnRunAll" class="primary">Run all queries</button>
           </div>
         </div>
         <div id="queryList" class="chips"></div>
       </div>
-      <div class="grid two">
-        <div class="card">
-          <h3>Live progress</h3>
+
+      <div class="grid two finder-grid">
+        <!-- Live progress -->
+        <div class="card panel">
+          <div class="panel-header">
+            <h3>Live progress</h3>
+            <span id="logCount" class="count-badge">0 lines</span>
+          </div>
           <pre id="logs" class="logs"></pre>
         </div>
-        <div class="card">
-          <h3>Leads</h3>
+
+        <!-- Leads -->
+        <div class="card panel">
+          <div class="panel-header">
+            <div class="row wrap">
+              <h3>Leads</h3>
+              <span id="leadCount" class="count-badge">0</span>
+            </div>
+            <div class="segmented" role="group" aria-label="Contact filter">
+              <button id="filterAll" class="seg active" data-filter="all">All leads</button>
+              <button id="filterContact" class="seg" data-filter="contact">Has contact</button>
+            </div>
+          </div>
           <div class="table-wrap">
-            <table>
+            <table class="leads-table">
               <thead>
                 <tr>
                   <th>Business</th>
@@ -92,8 +110,7 @@
 
     <!-- Approval Queue -->
     <section id="tab-queue" class="tab hidden">
-      <p class="hint">Review each draft, edit inline, then send by email or open WhatsApp. Edits are saved before any
-        action.</p>
+      <p class="hint">Review each draft, edit inline, then send by email or open WhatsApp. Edits are saved before any action.</p>
       <div id="queue" class="queue"></div>
     </section>
 
@@ -104,15 +121,7 @@
         <h3>Outreach history</h3>
         <div class="table-wrap">
           <table>
-            <thead>
-              <tr>
-                <th>When</th>
-                <th>Lead</th>
-                <th>Channel</th>
-                <th>Result</th>
-                <th>Detail</th>
-              </tr>
-            </thead>
+            <thead><tr><th>When</th><th>Lead</th><th>Channel</th><th>Result</th><th>Detail</th></tr></thead>
             <tbody id="historyRows"></tbody>
           </table>
         </div>
@@ -123,5 +132,4 @@
   <div id="toast" class="toast"></div>
   <script src="app.js"></script>
 </body>
-
 </html>
