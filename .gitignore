@@ -1,0 +1,27 @@
+# Secrets: never commit real keys
+.env
+.env.*
+!.env.example
+
+# Dependencies
+node_modules/
+
+# Local database and runtime data (SQLite, including WAL side files)
+*.db
+*.db-wal
+*.db-shm
+data/
+
+# Ignore everything in db/ except the schema code
+db/*
+!db/database.js
+
+# Logs
+logs/
+*.log
+
+# OS and editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

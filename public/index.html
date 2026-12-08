@@ -1,0 +1,127 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>PrimeReach</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+
+<body>
+  <header class="topbar">
+    <div class="brand">Prime<span>Reach</span></div>
+    <div class="right">
+      <select id="campaignSelect" title="Active campaign"></select>
+      <span id="modeBadge" class="badge">…</span>
+    </div>
+  </header>
+
+  <nav class="tabs">
+    <button class="active" data-tab="campaigns">Campaigns &amp; ICP</button>
+    <button data-tab="finder">Lead Finder</button>
+    <button data-tab="queue">Approval Queue</button>
+    <button data-tab="analytics">Sent &amp; Analytics</button>
+  </nav>
+
+  <main>
+    <!-- Campaigns & ICP -->
+    <section id="tab-campaigns" class="tab">
+      <div class="grid two">
+        <div class="card">
+          <h3>Product campaign</h3>
+          <label>Product name <input id="cName" /></label>
+          <label>Product URL <input id="cUrl" placeholder="https://" /></label>
+          <label>Short description <textarea id="cDesc" rows="3"></textarea></label>
+          <label>Target region <input id="cRegion" placeholder="Lagos, Nigeria" /></label>
+          <label>Outbound goal <input id="cGoal" placeholder="Sell SaaS acquisition" /></label>
+          <div class="row">
+            <button id="btnSaveCampaign" class="primary">Save campaign</button>
+            <button id="btnNewCampaign">New</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <h3>Ideal customer profile</h3>
+          <button id="btnAnalyze" class="primary" disabled>Run Auto-ICP Analyzer</button>
+          <label>Value proposition <textarea id="icpValue" rows="2"></textarea></label>
+          <label>Pain points (one per line) <textarea id="icpPain" rows="4"></textarea></label>
+          <label>Pitch angle <textarea id="icpPitch" rows="2"></textarea></label>
+          <label>Search queries (one per line, max 5) <textarea id="icpQueries" rows="4"></textarea></label>
+          <button id="btnSaveIcp" disabled>Save ICP &amp; queries</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- Lead Finder -->
+    <section id="tab-finder" class="tab hidden">
+      <div class="card">
+        <div class="row between">
+          <h3>Search queries</h3>
+          <div class="row">
+            <button id="stopDiscoveryBtn" class="danger" disabled>Stop</button>
+            <button id="btnRunAll" class="primary">Run all queries</button>
+          </div>
+        </div>
+        <div id="queryList" class="chips"></div>
+      </div>
+      <div class="grid two">
+        <div class="card">
+          <h3>Live progress</h3>
+          <pre id="logs" class="logs"></pre>
+        </div>
+        <div class="card">
+          <h3>Leads</h3>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Business</th>
+                  <th>Website</th>
+                  <th>Email</th>
+                  <th>Phone</th>
+                  <th>Status</th>
+                </tr>
+              </thead>
+              <tbody id="leadRows"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Approval Queue -->
+    <section id="tab-queue" class="tab hidden">
+      <p class="hint">Review each draft, edit inline, then send by email or open WhatsApp. Edits are saved before any
+        action.</p>
+      <div id="queue" class="queue"></div>
+    </section>
+
+    <!-- Analytics -->
+    <section id="tab-analytics" class="tab hidden">
+      <div id="statCards" class="stats"></div>
+      <div class="card">
+        <h3>Outreach history</h3>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>When</th>
+                <th>Lead</th>
+                <th>Channel</th>
+                <th>Result</th>
+                <th>Detail</th>
+              </tr>
+            </thead>
+            <tbody id="historyRows"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <div id="toast" class="toast"></div>
+  <script src="app.js"></script>
+</body>
+
+</html>
