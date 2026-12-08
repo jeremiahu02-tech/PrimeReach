@@ -13,6 +13,7 @@ let canFindMoreNow = false;
 let hasRunNow = false;
 let leadFilter = 'all';   // 'all' | 'contact'
 let leadCache = [];
+let queueLeads = new Map(); // lead id (string) -> lead, for the current approval queue
 
 async function api(path, opts = {}) {
     const res = await fetch(path, {
@@ -321,6 +322,7 @@ setInterval(() => {
 async function loadQueue() {
     if (!cur) return;
     const leads = await api(`/api/leads?campaign=${cur.id}&status=drafted,approved`);
+    queueLeads = new Map(leads.map((l) => [String(l.id), l]));
     const box = $('#queue');
     if (!leads.length) {
         box.innerHTML = '<p class="hint">Nothing waiting for review. Run discovery to generate drafts.</p>';
@@ -336,7 +338,7 @@ async function loadQueue() {
       <label>WhatsApp message <textarea class="wa" rows="3">${esc(l.whatsapp_message)}</textarea></label>
       <div class="actions">
         <button class="primary" data-act="email" ${l.emails.length ? '' : 'disabled title="No email found"'}>Approve &amp; Send Email</button>
-        <button class="ok" data-act="wa" ${l.whatsapp_message && l.phone ? '' : 'disabled title="No phone number"'}>Open WhatsApp</button>
+        <button class="ok" data-act="wa" ${l.whatsapp_message && (l.whatsapp_phone || l.phone) ? '' : 'disabled title="No phone number"'}>Open WhatsApp</button>
         <button class="danger" data-act="skip">Skip</button>
       </div>
     </div>`
@@ -348,16 +350,46 @@ async function loadQueue() {
     });
 }
 
-// Opens the WhatsApp chat in one persistent named tab. Mobile uses wa.me; desktop
-// goes straight to WhatsApp Web, so the browser doesn't bounce through the
-// whatsapp:// protocol handler.
-function openWhatsApp(links) {
-    const url = IS_MOBILE ? links.mobile : links.desktop;
-    window.open(url, WHATSAPP_TAB);
+// ---------- WhatsApp URL resolution ----------
+// Builds both URLs from a phone number and message. Digits only, country code kept.
+function buildWhatsAppUrls(phone, message) {
+    const digits = String(phone || '').replace(/\D/g, '');
+    if (!digits) return null;
+    const text = encodeURIComponent(message || '');
+    return {
+        desktop: `https://web.whatsapp.com/send?phone=${digits}&text=${text}`,
+        mobile: `https://wa.me/${digits}?text=${text}`,
+    };
 }
 
+// Accepts any of the response shapes the server might return:
+//   { urls: { desktop, mobile } }   { links: { desktop, mobile } }   { whatsappUrl }
+// If none is present, rebuilds the URLs from the lead's phone and the edited message.
+function resolveWhatsAppUrls(res, lead, message) {
+    const urls = res?.urls || res?.links || null;
+    if (urls?.desktop || urls?.mobile) {
+        return { desktop: urls.desktop || urls.mobile, mobile: urls.mobile || urls.desktop };
+    }
+    if (typeof res?.whatsappUrl === 'string' && res.whatsappUrl) {
+        return { desktop: res.whatsappUrl, mobile: res.whatsappUrl };
+    }
+    return buildWhatsAppUrls(lead?.whatsapp_phone || lead?.phone, message);
+}
+
+// Opens the chat in the persistent named tab. Returns false (instead of throwing) if blocked.
+function openWhatsApp(url) {
+    const win = window.open(url, WHATSAPP_TAB);
+    if (!win) {
+        toast('Popup blocked. Allow popups for this site, then try again.', true);
+        return false;
+    }
+    return true;
+}
+
+// ---------- Queue actions ----------
 async function queueAction(id, action, btn) {
     const card = document.querySelector(`[data-card="${id}"]`);
+    const lead = queueLeads.get(String(id));
     const edits = {
         email_subject: card.querySelector('.subj').value,
         email_body: card.querySelector('.body').value,
@@ -371,7 +403,7 @@ async function queueAction(id, action, btn) {
 
     btn.disabled = true;
     await run(async () => {
-        // Save the inline edits first. The WhatsApp link is built from the saved message.
+        // Save inline edits first, so the WhatsApp link uses the latest message.
         await api(`/api/leads/${id}`, { method: 'PUT', body: edits });
 
         if (action === 'email') {
@@ -380,8 +412,12 @@ async function queueAction(id, action, btn) {
             loadQueue();
         } else if (action === 'wa') {
             const r = await api(`/api/leads/${id}/whatsapp`, { method: 'POST' });
-            openWhatsApp(r.links);
-            toast('WhatsApp opened. Press send there.');
+            const urls = resolveWhatsAppUrls(r, lead, edits.whatsapp_message);
+            if (!urls) throw new Error('No phone number for this lead, so WhatsApp cannot be opened.');
+            const url = IS_MOBILE ? urls.mobile : urls.desktop;
+            if (openWhatsApp(url)) {
+                toast('WhatsApp opened. Press send there.');
+            }
             loadQueue();
         }
     });
