@@ -2,6 +2,9 @@ const $ = (s) => document.querySelector(s);
 const esc = (s) =>
     String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
+const IS_MOBILE = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
+const WHATSAPP_TAB = 'primereach_whatsapp'; // one named tab, reused across leads
+
 let campaigns = [];
 let cur = null;
 let runningNow = false;
@@ -345,6 +348,14 @@ async function loadQueue() {
     });
 }
 
+// Opens the WhatsApp chat in one persistent named tab. Mobile uses wa.me; desktop
+// goes straight to WhatsApp Web, so the browser doesn't bounce through the
+// whatsapp:// protocol handler.
+function openWhatsApp(links) {
+    const url = IS_MOBILE ? links.mobile : links.desktop;
+    window.open(url, WHATSAPP_TAB);
+}
+
 async function queueAction(id, action, btn) {
     const card = document.querySelector(`[data-card="${id}"]`);
     const edits = {
@@ -358,25 +369,22 @@ async function queueAction(id, action, btn) {
         return loadQueue();
     }
 
-    // Open a blank tab synchronously so popup blockers allow it.
-    let waWindow = null;
-    if (action === 'wa') waWindow = window.open('', '_blank');
-
     btn.disabled = true;
     await run(async () => {
+        // Save the inline edits first. The WhatsApp link is built from the saved message.
         await api(`/api/leads/${id}`, { method: 'PUT', body: edits });
+
         if (action === 'email') {
             const r = await api(`/api/leads/${id}/send-email`, { method: 'POST' });
             toast(r.dryRun ? 'Dry run: simulated send queued' : `Email queued (position ${r.position})`);
             loadQueue();
         } else if (action === 'wa') {
             const r = await api(`/api/leads/${id}/whatsapp`, { method: 'POST' });
-            if (waWindow) waWindow.location.href = r.link;
+            openWhatsApp(r.links);
             toast('WhatsApp opened. Press send there.');
             loadQueue();
         }
     });
-    if (waWindow && waWindow.location.href === 'about:blank') waWindow.close();
     btn.disabled = false;
 }
 
