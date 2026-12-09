@@ -532,8 +532,9 @@ app.get('/api/config', wrap(async (req, res) => {
         maxLeadsPerRun: MAX_LEADS_PER_RUN,
         mail: mailer.mailStatus(),
         database: 'postgres',
-    }));
+    });
 }));
+
 
 // Final error handler. Must come after all routes.
 app.use((err, req, res, next) => {
