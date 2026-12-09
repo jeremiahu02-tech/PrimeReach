@@ -19,11 +19,11 @@ const randomDelayMs = () => {
     return (min + Math.random() * (max - min)) * 1000;
 };
 
-// Removes every configured secret from text before it reaches logs, the DB, or the UI.
+// Removes secrets from text before it reaches logs, the database, or the UI.
 function redact(msg) {
     let out = String(msg || '');
     for (const k of Object.keys(process.env)) {
-        if (/KEY|PASS|SECRET/i.test(k) && process.env[k] && process.env[k].length > 4) {
+        if (/KEY|PASS|SECRET|DATABASE_URL/i.test(k) && process.env[k] && process.env[k].length > 4) {
             out = out.split(process.env[k]).join('***');
         }
     }
@@ -32,7 +32,6 @@ function redact(msg) {
 
 // ---------- Sender addresses ----------
 // Accepts "Display Name <email@domain.com>" or a bare "email@domain.com".
-// Returns { name, email } with name optional.
 function parseSender(raw) {
     const s = String(raw || '').trim();
     const m = s.match(/^(.*?)\s*<\s*([^>]+?)\s*>$/);
@@ -62,7 +61,6 @@ function senderFor(provider, index) {
 
 // ---------- Key pools ----------
 // Collects PREFIX_N (numbered) plus an optional single PREFIX_API_KEY fallback.
-// Each entry keeps its index so the matching sender can be looked up.
 // Duplicate values are dropped so the same key is never tried twice.
 function buildPool(displayName, numberedPrefix, fallbackVar, senderProvider) {
     const re = new RegExp(`^${numberedPrefix}_(\\d+)$`);
@@ -87,14 +85,13 @@ function buildPool(displayName, numberedPrefix, fallbackVar, senderProvider) {
 const resendPool = () => buildPool('Resend', 'RESEND_API_KEY', 'RESEND_API_KEY', 'resend');
 const brevoPool = () => buildPool('Brevo', 'BREVO_API_KEY', 'BREVO_API_KEY', 'brevo');
 
-// Per-key cooldown state keyed by label (never the secret), and a round-robin cursor per provider.
+// Per-key cooldowns keyed by label (never the secret), and a round-robin cursor per provider.
 const cooldownUntil = new Map();
 const cursor = new Map();
 const inCooldown = (label) => (cooldownUntil.get(label) || 0) > Date.now();
 
-// Decides how to handle a failed API call.
-//   rotate: try the next key and cool this one down
-//   fatal:  the message is bad (for example an invalid recipient or unverified sender); no key will help
+// rotate: try the next key and cool this one down
+// fatal:  the message is bad (invalid recipient or unverified sender); no key will help
 function classifyApiError(err) {
     const status = err.response?.status;
     if (status === 401) return { action: 'rotate', reason: 'invalid or revoked key (401)', cooldownMs: 24 * 3600_000 };
@@ -134,7 +131,6 @@ function isSmtpTransportFailure(err) {
 }
 
 // ---------- HTTPS providers ----------
-// Each sender takes (key, from, msg) and throws an axios-style error on failure.
 async function sendViaResend(key, from, { to, subject, text }) {
     await axios.post(
         'https://api.resend.com/emails',
@@ -157,7 +153,6 @@ const PROVIDERS = [
 ];
 
 // Tries every key of one provider, round-robin, skipping cooled-down keys.
-// Resolves with the label that succeeded, or throws a summary error.
 async function sendViaProvider(p, msg) {
     const entries = p.pool();
     if (!entries.length) throw Object.assign(new Error(`${p.name}: no keys set`), { skip: true });
@@ -180,7 +175,6 @@ async function sendViaProvider(p, msg) {
             if (cooldownMs) cooldownUntil.set(entry.label, Date.now() + cooldownMs);
             lastReason = `${entry.label}: ${reason}`;
             if (action === 'fatal') {
-                // Bad message, not a bad key. Stop here so the other keys aren't spent on it.
                 const detail = err.response?.data?.message || err.response?.data?.name || '';
                 throw Object.assign(new Error(redact(`${entry.label}: ${reason} ${detail}`)), { fatal: true });
             }
@@ -190,7 +184,7 @@ async function sendViaProvider(p, msg) {
     throw new Error(redact(lastReason));
 }
 
-// Sends one email across the configured chain. Returns the label of the key or transport that worked.
+// Sends one email across the chain. Returns the label of the key or transport that worked.
 async function sendEmail(msg) {
     const mode = transportMode();
 
@@ -206,7 +200,6 @@ async function sendEmail(msg) {
         throw new Error('MAIL_TRANSPORT=smtp but SMTP_HOST, SMTP_USER or SMTP_PASS is missing');
     }
 
-    // Resend first (primary), then Brevo (fallback). Each walks its own key pool.
     const errors = [];
     for (const p of PROVIDERS) {
         try {
@@ -225,10 +218,9 @@ async function sendEmail(msg) {
     );
 }
 
-// Status summary for /api/config. Shows senders without exposing keys.
+// Status for /api/config. Shows senders but never keys.
 function mailStatus() {
-    const describe = (pool) =>
-        pool.map((e) => ({ key: e.label, from: e.from.email }));
+    const describe = (pool) => pool.map((e) => ({ key: e.label, from: e.from.email }));
     return {
         smtp: smtpConfigured(),
         mode: transportMode(),
@@ -237,49 +229,69 @@ function mailStatus() {
     };
 }
 
+// ---------- Database helpers ----------
+async function sentToday() {
+    const r = await db.get(
+        `SELECT COUNT(*)::int AS c FROM outreach_logs
+     WHERE channel = 'email' AND status = 'sent' AND created_at::date = CURRENT_DATE`
+    );
+    return r ? r.c : 0;
+}
+
+async function alreadySent(leadId) {
+    return !!(await db.get(
+        `SELECT 1 AS x FROM outreach_logs WHERE lead_id = $1 AND channel = 'email' AND status = 'sent' LIMIT 1`,
+        [leadId]
+    ));
+}
+
+async function setStatus(leadId, status) {
+    await db.run('UPDATE leads SET status = $1 WHERE id = $2', [status, leadId]);
+}
+
+async function logOutreach(leadId, status, detail) {
+    await db.run(
+        `INSERT INTO outreach_logs (lead_id, channel, status, detail) VALUES ($1, 'email', $2, $3)`,
+        [leadId, status, redact(detail)]
+    );
+}
+
 // ---------- Queue ----------
 let chain = Promise.resolve(); // one send at a time
 let pending = 0;
 let lastSentAt = 0;
-const pendingLeads = new Set(); // lead ids already waiting, so repeat clicks don't stack
+const pendingLeads = new Set(); // lead ids waiting to send, so repeat clicks don't stack
 
-function sentToday() {
-    return db
-        .prepare(`SELECT COUNT(*) AS c FROM outreach_logs WHERE channel='email' AND status='sent' AND date(created_at)=date('now')`)
-        .get().c;
-}
-
-function logOutreach(leadId, status, detail) {
-    db.prepare(`INSERT INTO outreach_logs (lead_id, channel, status, detail) VALUES (?, 'email', ?, ?)`).run(
-        leadId,
-        status,
-        redact(detail)
-    );
+function parseEmails(lead) {
+    try {
+        return JSON.parse(lead.emails || '[]');
+    } catch {
+        return [];
+    }
 }
 
 async function runJob(leadId, log) {
-    const lead = db.prepare('SELECT * FROM leads WHERE id = ?').get(leadId);
+    const lead = await db.get('SELECT * FROM leads WHERE id = $1', [leadId]);
     if (!lead) return;
 
-    // Never send twice to the same lead.
-    if (lead.status === 'sent') return log(`Skipped ${lead.name}: already sent`);
+    if (await alreadySent(leadId)) return log(`Skipped ${lead.name}: already sent`);
 
-    const to = JSON.parse(lead.emails || '[]')[0];
+    const to = parseEmails(lead)[0];
     if (!to) {
-        db.prepare(`UPDATE leads SET status='failed' WHERE id=?`).run(leadId);
-        logOutreach(leadId, 'failed', 'No email address on this lead');
+        await setStatus(leadId, 'failed');
+        await logOutreach(leadId, 'failed', 'No email address on this lead');
         return log(`Skipped ${lead.name}: no email address`);
     }
 
-    if (sentToday() >= dailyLimit()) {
-        // Return the lead to the queue as a draft so it can be retried tomorrow.
-        db.prepare(`UPDATE leads SET status='drafted' WHERE id=?`).run(leadId);
+    if ((await sentToday()) >= dailyLimit()) {
+        // Leave it in the queue as a draft so it can go out tomorrow.
+        await setStatus(leadId, 'drafted');
         return log(`Daily limit of ${dailyLimit()} emails reached. ${lead.name} stays in the queue.`);
     }
 
     if (isDryRun()) {
-        db.prepare(`UPDATE leads SET status='drafted' WHERE id=?`).run(leadId);
-        logOutreach(leadId, 'dry_run', `Would send to ${to}`);
+        await setStatus(leadId, 'drafted');
+        await logOutreach(leadId, 'dry_run', `Would send to ${to}`);
         return log(`[DRY RUN] Simulated email to ${to} (${lead.name})`);
     }
 
@@ -292,33 +304,39 @@ async function runJob(leadId, log) {
     try {
         const via = await sendEmail({ to, subject: lead.email_subject, text: lead.email_body });
         lastSentAt = Date.now();
-        db.prepare(`UPDATE leads SET status='sent' WHERE id=?`).run(leadId);
-        logOutreach(leadId, 'sent', `Sent to ${to} via ${via}`);
+        await setStatus(leadId, 'sent');
+        await logOutreach(leadId, 'sent', `Sent to ${to} via ${via}`);
         log(`Sent email to ${to} (${lead.name}) via ${via}`);
     } catch (e) {
         const msg = redact(e.message);
-        db.prepare(`UPDATE leads SET status='failed' WHERE id=?`).run(leadId);
-        logOutreach(leadId, 'failed', msg);
+        await setStatus(leadId, 'failed');
+        await logOutreach(leadId, 'failed', msg);
         log(`Email to ${to} failed: ${msg}`);
     }
 }
 
 // Queues a send. Repeat requests for a lead already waiting are ignored.
 function enqueueEmail(leadId, log = () => { }) {
-    if (pendingLeads.has(leadId)) {
-        log(`Lead ${leadId} is already in the send queue.`);
+    const id = Number(leadId);
+    if (pendingLeads.has(id)) {
+        log(`Lead ${id} is already in the send queue.`);
         return pending;
     }
-    pendingLeads.add(leadId);
+    pendingLeads.add(id);
     pending++;
     chain = chain
-        .then(() => runJob(leadId, log))
+        .then(() => runJob(id, log))
         .catch((e) => log(`Mailer error: ${redact(e.message)}`))
         .finally(() => {
-            pendingLeads.delete(leadId);
+            pendingLeads.delete(id);
             pending--;
         });
     return pending;
 }
 
-module.exports = { enqueueEmail, sentToday, isDryRun, mailStatus };
+// True while a lead's email is waiting in the send queue.
+function isQueued(leadId) {
+    return pendingLeads.has(Number(leadId));
+}
+
+module.exports = { enqueueEmail, sentToday, isDryRun, mailStatus, isQueued, alreadySent };

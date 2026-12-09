@@ -3,7 +3,8 @@ const esc = (s) =>
     String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
 const IS_MOBILE = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
-const WHATSAPP_TAB = 'primereach_whatsapp'; // one named tab, reused across leads
+const WHATSAPP_TAB = 'primereach_whatsapp';
+const CHAN_STYLE = 'border-top:1px solid var(--border);padding-top:12px;margin-top:12px';
 
 let campaigns = [];
 let cur = null;
@@ -11,10 +12,12 @@ let runningNow = false;
 let prevRunning = false;
 let canFindMoreNow = false;
 let hasRunNow = false;
-let leadFilter = 'all';   // 'all' | 'contact'
+let leadFilter = 'all';
 let leadCache = [];
-let queueLeads = new Map(); // lead id (string) -> lead, for the current approval queue
-const emailInFlight = new Set(); // lead ids with an email request currently underway
+let queueLeads = new Map();   // lead id (string) -> queue item
+let queueSig = '';            // signature of the last rendered queue, to avoid needless redraws
+let queueHasQueued = false;   // true while any email is waiting to send
+const emailInFlight = new Set();
 
 async function api(path, opts = {}) {
     const res = await fetch(path, {
@@ -91,6 +94,7 @@ function selectCampaign(id) {
     canFindMoreNow = false;
     hasRunNow = false;
     leadCache = [];
+    queueSig = '';
     renderCampaign();
     renderQueries();
     loadActiveTab();
@@ -211,11 +215,10 @@ $('#btnSaveIcp').onclick = () =>
         renderQueries();
     }, 'ICP and queries saved');
 
-// ---------- Lead Finder: start, stop, find more ----------
-// mode 'fresh' starts from query 1 and page 1. 'more' resumes from the server's saved cursor.
+// ---------- Lead Finder ----------
 async function startDiscovery(mode, queries) {
     if (!cur) return;
-    setRunning(true); // optimistic; pollLogs corrects this from the server
+    setRunning(true);
     await run(async () => {
         const body = mode === 'fresh' ? { queries } : undefined;
         const endpoint = mode === 'more' ? 'discover/more' : 'discover';
@@ -239,7 +242,6 @@ $('#stopDiscoveryBtn').onclick = async () => {
     pollLogs();
 };
 
-// Shows a line in Live progress immediately, before the server confirms.
 function appendLocalLog(line) {
     const pre = $('#logs');
     pre.textContent += (pre.textContent ? '\n' : '') + `[${new Date().toLocaleTimeString()}] ${line}`;
@@ -262,7 +264,6 @@ async function pollLogs() {
     canFindMoreNow = r.canFindMore;
     setRunning(r.running);
 
-    // Refresh leads while a run is active, and once more when it ends.
     if ((r.running || prevRunning) && activeTab() === 'finder') loadLeads();
     prevRunning = r.running;
 }
@@ -317,65 +318,163 @@ document.querySelectorAll('.segmented .seg').forEach((b) => {
 
 setInterval(() => {
     if (cur) pollLogs();
+    if (cur && activeTab() === 'queue' && queueHasQueued) loadQueue();
 }, 2000);
 
 // ---------- Approval Queue ----------
+// Shows only unsent channels. A sent email or opened WhatsApp chat is removed from its
+// card, and the card disappears once nothing is left to send.
 async function loadQueue() {
     if (!cur) return;
-    const leads = await api(`/api/leads?campaign=${cur.id}&status=drafted,approved`);
+    const campaignAtStart = cur.id;
+    const leads = await api(`/api/campaigns/${campaignAtStart}/queue`).catch(() => null);
+    if (!leads || !cur || cur.id !== campaignAtStart) return;
+
     queueLeads = new Map(leads.map((l) => [String(l.id), l]));
+    queueHasQueued = leads.some((l) => l.emailQueued);
+
+    const sig = JSON.stringify(
+        leads.map((l) => [l.id, l.channels.email, l.channels.whatsapp, l.emailQueued, emailInFlight.has(String(l.id))])
+    );
+    if (sig === queueSig) return;
+    queueSig = sig;
+    renderQueue(leads);
+}
+
+// Keeps unsaved edits in open cards when the queue redraws.
+function captureDrafts() {
+    const out = {};
+    document.querySelectorAll('[data-card]').forEach((card) => {
+        const fields = {};
+        card.querySelectorAll('.subj, .body, .wa').forEach((el) => (fields[el.className] = el.value));
+        out[card.dataset.card] = fields;
+    });
+    return out;
+}
+
+function restoreDrafts(saved) {
+    Object.entries(saved).forEach(([id, fields]) => {
+        const card = document.querySelector(`[data-card="${id}"]`);
+        if (!card) return;
+        Object.entries(fields).forEach(([cls, val]) => {
+            const el = card.querySelector(`.${cls}`);
+            if (el) el.value = val;
+        });
+    });
+}
+
+function renderQueue(leads) {
     const box = $('#queue');
     if (!leads.length) {
         box.innerHTML = '<p class="hint">Nothing waiting for review. Run discovery to generate drafts.</p>';
         return;
     }
-    box.innerHTML = leads
-        .map((l) => {
-            const noEmail = !l.emails.length;
-            const queued = l.status === 'approved';
-            const emailLabel = queued ? 'Queued ✓' : 'Approve &amp; Send Email';
-            const emailAttrs = noEmail
-                ? 'disabled title="No email found"'
-                : queued
-                    ? 'disabled title="Already in the send queue"'
-                    : '';
-            return `
-    <div class="card" data-card="${l.id}">
-      <div class="meta"><strong>${esc(l.name)}</strong> · ${esc(l.emails[0] || 'no email')} · ${esc(l.phone || 'no phone')}</div>
-      <label>Subject <input class="subj" value="${esc(l.email_subject)}" /></label>
-      <label>Email body <textarea class="body" rows="6">${esc(l.email_body)}</textarea></label>
-      <label>WhatsApp message <textarea class="wa" rows="3">${esc(l.whatsapp_message)}</textarea></label>
-      <div class="actions">
-        <button class="primary" data-act="email" data-no-email="${noEmail ? 1 : 0}" ${emailAttrs}>${emailLabel}</button>
-        <button class="ok" data-act="wa" ${l.whatsapp_message && (l.whatsapp_phone || l.phone) ? '' : 'disabled title="No phone number"'}>Open WhatsApp</button>
-        <button class="danger" data-act="skip">Skip</button>
-      </div>
-    </div>`;
-        })
-        .join('');
-
+    const saved = captureDrafts();
+    box.innerHTML = leads.map(cardHtml).join('');
+    restoreDrafts(saved);
     box.querySelectorAll('[data-act]').forEach((btn) => {
         btn.onclick = () => queueAction(btn.closest('[data-card]').dataset.card, btn.dataset.act, btn);
     });
 }
 
-// Email button states: idle (clickable), sending (in flight), queued (waiting on the server).
-function setEmailButton(btn, state) {
-    const noEmail = btn.dataset.noEmail === '1';
-    if (state === 'sending') {
-        btn.textContent = 'Sending…';
-        btn.disabled = true;
-    } else if (state === 'queued') {
-        btn.textContent = 'Queued ✓';
-        btn.disabled = true;
-    } else {
-        btn.textContent = 'Approve & Send Email';
-        btn.disabled = noEmail;
+function cardHtml(l) {
+    const id = String(l.id);
+    const busy = emailInFlight.has(id);
+
+    let emailBlock = '';
+    if (l.channels.email) {
+        const label = l.emailQueued ? 'Queued ✓' : busy ? 'Sending…' : 'Approve & Send Email';
+        const disabled = l.emailQueued || busy ? 'disabled' : '';
+        emailBlock = `
+      <div class="chan" style="${CHAN_STYLE}">
+        <div class="hint">Email · ${esc(l.emails[0])}</div>
+        <label>Subject <input class="subj" value="${esc(l.email_subject)}" /></label>
+        <label>Body <textarea class="body" rows="6">${esc(l.email_body)}</textarea></label>
+        <div class="actions"><button class="primary" data-act="email" ${disabled}>${label}</button></div>
+      </div>`;
+    }
+
+    let waBlock = '';
+    if (l.channels.whatsapp) {
+        waBlock = `
+      <div class="chan" style="${CHAN_STYLE}">
+        <div class="hint">WhatsApp · +${esc(l.whatsapp_phone)}</div>
+        <label>Message <textarea class="wa" rows="3">${esc(l.whatsapp_message)}</textarea></label>
+        <div class="actions"><button class="ok" data-act="wa">Open WhatsApp</button></div>
+      </div>`;
+    }
+
+    return `
+    <div class="card" data-card="${id}">
+      <div class="meta"><strong>${esc(l.name)}</strong> · ${esc(l.address || '')}</div>
+      ${emailBlock}
+      ${waBlock}
+      <div class="actions"><button class="danger" data-act="skip">Skip lead</button></div>
+    </div>`;
+}
+
+async function queueAction(id, action, btn) {
+    const lead = queueLeads.get(String(id));
+    const card = document.querySelector(`[data-card="${id}"]`);
+    if (!lead || !card) return;
+
+    if (action === 'skip') {
+        await run(() => api(`/api/leads/${id}/skip`, { method: 'POST' }), 'Lead skipped');
+        return loadQueue();
+    }
+    if (action === 'email') return sendEmailAction(id, card, btn);
+    if (action === 'wa') return openWhatsAppAction(id, lead, card, btn);
+}
+
+async function sendEmailAction(id, card, btn) {
+    const key = String(id);
+    if (emailInFlight.has(key)) return;
+    emailInFlight.add(key);
+    btn.disabled = true;
+    btn.textContent = 'Sending…';
+
+    try {
+        await api(`/api/leads/${id}`, {
+            method: 'PUT',
+            body: {
+                email_subject: card.querySelector('.subj').value,
+                email_body: card.querySelector('.body').value,
+            },
+        });
+        const r = await api(`/api/leads/${id}/send-email`, { method: 'POST' });
+        toast(r.dryRun ? 'Dry run: simulated send queued' : `Email queued (position ${r.position})`);
+    } catch (e) {
+        toast(e.message, true);
+    } finally {
+        emailInFlight.delete(key);
+        await loadQueue();
+    }
+}
+
+async function openWhatsAppAction(id, lead, card, btn) {
+    btn.disabled = true;
+    try {
+        const message = card.querySelector('.wa').value;
+        await api(`/api/leads/${id}`, { method: 'PUT', body: { whatsapp_message: message } });
+        const r = await api(`/api/leads/${id}/whatsapp`, { method: 'POST' });
+
+        const urls = resolveWhatsAppUrls(r, lead, message);
+        if (!urls) throw new Error('No phone number for this lead, so WhatsApp cannot be opened.');
+
+        // Only document the action once the window actually opened.
+        if (openWhatsApp(IS_MOBILE ? urls.mobile : urls.desktop)) {
+            await api(`/api/leads/${id}/whatsapp-opened`, { method: 'POST' });
+            toast('WhatsApp opened. Press send there.');
+        }
+    } catch (e) {
+        toast(e.message, true);
+    } finally {
+        btn.disabled = false;
+        await loadQueue();
     }
 }
 
 // ---------- WhatsApp URL resolution ----------
-// Builds both URLs from a phone number and message. Digits only, country code kept.
 function buildWhatsAppUrls(phone, message) {
     const digits = String(phone || '').replace(/\D/g, '');
     if (!digits) return null;
@@ -386,11 +485,9 @@ function buildWhatsAppUrls(phone, message) {
     };
 }
 
-// Accepts any of the response shapes the server might return:
-//   { urls: { desktop, mobile } }   { links: { desktop, mobile } }   { whatsappUrl }
-// If none is present, rebuilds the URLs from the lead's phone and the edited message.
+// Accepts { links }, { urls }, or { whatsappUrl }. Falls back to building URLs from the lead.
 function resolveWhatsAppUrls(res, lead, message) {
-    const urls = res?.urls || res?.links || null;
+    const urls = res?.links || res?.urls || null;
     if (urls?.desktop || urls?.mobile) {
         return { desktop: urls.desktop || urls.mobile, mobile: urls.mobile || urls.desktop };
     }
@@ -400,7 +497,7 @@ function resolveWhatsAppUrls(res, lead, message) {
     return buildWhatsAppUrls(lead?.whatsapp_phone || lead?.phone, message);
 }
 
-// Opens the chat in the persistent named tab. Returns false (instead of throwing) if blocked.
+// Returns false instead of throwing when the browser blocks the popup.
 function openWhatsApp(url) {
     const win = window.open(url, WHATSAPP_TAB);
     if (!win) {
@@ -408,63 +505,6 @@ function openWhatsApp(url) {
         return false;
     }
     return true;
-}
-
-// ---------- Queue actions ----------
-async function queueAction(id, action, btn) {
-    const card = document.querySelector(`[data-card="${id}"]`);
-    const lead = queueLeads.get(String(id));
-    const edits = {
-        email_subject: card.querySelector('.subj').value,
-        email_body: card.querySelector('.body').value,
-        whatsapp_message: card.querySelector('.wa').value,
-    };
-
-    if (action === 'skip') {
-        await run(() => api(`/api/leads/${id}/skip`, { method: 'POST' }), 'Skipped');
-        return loadQueue();
-    }
-
-    if (action === 'email') {
-        // Block repeat clicks before the request even starts.
-        if (emailInFlight.has(String(id))) return;
-        emailInFlight.add(String(id));
-        setEmailButton(btn, 'sending');
-
-        let queued = false;
-        try {
-            await api(`/api/leads/${id}`, { method: 'PUT', body: edits });
-            const r = await api(`/api/leads/${id}/send-email`, { method: 'POST' });
-            queued = true;
-            toast(r.dryRun ? 'Dry run: simulated send queued' : `Email queued (position ${r.position})`);
-        } catch (e) {
-            toast(e.message, true);
-        } finally {
-            emailInFlight.delete(String(id));
-            if (queued) {
-                setEmailButton(btn, 'queued');
-                loadQueue(); // the server now reports this lead as approved, which keeps it Queued
-            } else {
-                setEmailButton(btn, 'idle'); // failed: let the user retry cleanly
-            }
-        }
-        return;
-    }
-
-    if (action === 'wa') {
-        btn.disabled = true;
-        await run(async () => {
-            // Save inline edits first, so the WhatsApp link uses the latest message.
-            await api(`/api/leads/${id}`, { method: 'PUT', body: edits });
-            const r = await api(`/api/leads/${id}/whatsapp`, { method: 'POST' });
-            const urls = resolveWhatsAppUrls(r, lead, edits.whatsapp_message);
-            if (!urls) throw new Error('No phone number for this lead, so WhatsApp cannot be opened.');
-            const url = IS_MOBILE ? urls.mobile : urls.desktop;
-            if (openWhatsApp(url)) toast('WhatsApp opened. Press send there.');
-            loadQueue();
-        });
-        btn.disabled = false;
-    }
 }
 
 // ---------- Analytics ----------

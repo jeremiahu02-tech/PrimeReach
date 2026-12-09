@@ -1,17 +1,43 @@
-const Database = require('better-sqlite3');
-const path = require('path');
-const fs = require('fs');
+const { Pool } = require('pg');
 
-const dataDir = path.join(__dirname, '..', 'data');
-fs.mkdirSync(dataDir, { recursive: true });
+const url = (process.env.DATABASE_URL || '').trim();
+if (!url) {
+  throw new Error('DATABASE_URL is not set. Add your PostgreSQL connection string to .env (see .env.example).');
+}
 
-const db = new Database(path.join(dataDir, 'primereach.db'));
-db.pragma('journal_mode = WAL');
-db.pragma('foreign_keys = ON');
+// Local Postgres usually has no TLS. Hosted Postgres (Render, Supabase, Neon) needs it.
+const isLocal = /localhost|127\.0\.0\.1/.test(url);
 
-db.exec(`
-  CREATE TABLE IF NOT EXISTS campaigns (
-    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+const pool = new Pool({
+  connectionString: url,
+  ssl: isLocal ? false : { rejectUnauthorized: false },
+  max: 10,
+  idleTimeoutMillis: 30000,
+  connectionTimeoutMillis: 10000,
+});
+
+pool.on('error', (err) => console.error('[db] idle client error:', err.message));
+
+// Every row.
+async function all(text, params = []) {
+  const r = await pool.query(text, params);
+  return r.rows;
+}
+
+// First row, or undefined.
+async function get(text, params = []) {
+  const r = await pool.query(text, params);
+  return r.rows[0];
+}
+
+// Raw result. Use rowCount for updates and deletes.
+function run(text, params = []) {
+  return pool.query(text, params);
+}
+
+const SCHEMA = [
+  `CREATE TABLE IF NOT EXISTS campaigns (
+    id            SERIAL PRIMARY KEY,
     name          TEXT NOT NULL,
     product_url   TEXT,
     description   TEXT,
@@ -19,11 +45,10 @@ db.exec(`
     goal          TEXT,
     icp_json      TEXT,
     queries_json  TEXT,
-    created_at    TEXT DEFAULT CURRENT_TIMESTAMP
-  );
-
-  CREATE TABLE IF NOT EXISTS leads (
-    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at    TIMESTAMPTZ DEFAULT NOW()
+  )`,
+  `CREATE TABLE IF NOT EXISTS leads (
+    id               SERIAL PRIMARY KEY,
     campaign_id      INTEGER NOT NULL REFERENCES campaigns(id) ON DELETE CASCADE,
     place_id         TEXT NOT NULL,
     name             TEXT,
@@ -39,21 +64,27 @@ db.exec(`
     email_body       TEXT,
     whatsapp_message TEXT,
     status           TEXT DEFAULT 'new',
-    created_at       TEXT DEFAULT CURRENT_TIMESTAMP,
+    created_at       TIMESTAMPTZ DEFAULT NOW(),
     UNIQUE (campaign_id, place_id)
-  );
+  )`,
+  `CREATE TABLE IF NOT EXISTS outreach_logs (
+    id          SERIAL PRIMARY KEY,
+    lead_id     INTEGER REFERENCES leads(id) ON DELETE CASCADE,
+    channel     TEXT,
+    status      TEXT,
+    detail      TEXT,
+    created_at  TIMESTAMPTZ DEFAULT NOW()
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_leads_campaign_status ON leads(campaign_id, status)`,
+  `CREATE INDEX IF NOT EXISTS idx_logs_created ON outreach_logs(created_at)`,
+  // Added for the Approval Queue, which looks up each lead's channel history.
+  `CREATE INDEX IF NOT EXISTS idx_logs_lead_channel ON outreach_logs(lead_id, channel)`,
+];
 
-  CREATE TABLE IF NOT EXISTS outreach_logs (
-    id         INTEGER PRIMARY KEY AUTOINCREMENT,
-    lead_id    INTEGER REFERENCES leads(id) ON DELETE CASCADE,
-    channel    TEXT,
-    status     TEXT,
-    detail     TEXT,
-    created_at TEXT DEFAULT CURRENT_TIMESTAMP
-  );
+// Creates tables and indexes if they don't exist. Safe to run on every start.
+async function init() {
+  for (const stmt of SCHEMA) await pool.query(stmt);
+  console.log('[db] PostgreSQL schema ready');
+}
 
-  CREATE INDEX IF NOT EXISTS idx_leads_campaign_status ON leads(campaign_id, status);
-  CREATE INDEX IF NOT EXISTS idx_logs_created ON outreach_logs(created_at);
-`);
-
-module.exports = db;
+module.exports = { pool, all, get, run, init };

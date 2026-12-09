@@ -13,16 +13,22 @@ app.use(express.json({ limit: '1mb' }));
 app.use(express.static(path.join(__dirname, 'public')));
 
 const PORT = Number(process.env.PORT || 3000);
-const HOST = '0.0.0.0'; // required for Render/Railway/containers
+const HOST = '0.0.0.0'; // required for Render, Railway, and containers
 const MAX_LEADS_PER_RUN = Number(process.env.MAX_LEADS_PER_RUN || 10);
 const MAX_PAGES_PER_QUERY = Number(process.env.MAX_PAGES_PER_QUERY || 3);
-const LLM_GAP_MS = 1500; // gentle pacing for free-tier LLM rate limits
+const LLM_GAP_MS = 1500;
 const LEAD_STATUSES = ['new', 'enriched', 'drafted', 'approved', 'sent', 'failed', 'replied', 'skipped', 'no_contact'];
+// Leads in these statuses can appear in the Approval Queue. Each channel leaves the
+// queue once it is documented in outreach_logs, so status alone never hides a lead.
+const QUEUE_STATUSES = ['drafted', 'approved', 'sent', 'failed'];
 
 const logs = {};
 const activeRuns = new Map(); // campaignId -> { stopRequested }
-const cursors = new Map();    // campaignId -> { queries, queryIndex, started, pageToken, pagesFetched, pending }
+const cursors = new Map();    // campaignId -> paging state for Find more
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// Express 4 does not catch rejected promises from async handlers. This passes them to the error handler.
+const wrap = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
 
 function log(cid, msg) {
     const line = `[${new Date().toLocaleTimeString()}] ${msg}`;
@@ -41,47 +47,56 @@ const parse = (s, fallback) => {
 };
 const campaignOut = (c) => (c ? { ...c, icp: parse(c.icp_json, null), queries: parse(c.queries_json, []) } : null);
 const leadOut = (l) => (l ? { ...l, emails: parse(l.emails, []) } : null);
-const getCampaign = (id) => campaignOut(db.prepare('SELECT * FROM campaigns WHERE id = ?').get(id));
-const getLead = (id) => db.prepare('SELECT * FROM leads WHERE id = ?').get(id);
-const getLeadByPlace = (cid, placeId) =>
-    db.prepare('SELECT * FROM leads WHERE campaign_id = ? AND place_id = ?').get(cid, placeId);
 
-const insertLead = db.prepare(`
-  INSERT OR IGNORE INTO leads
-    (campaign_id, place_id, name, address, website, phone, whatsapp_phone, rating, review_count, status)
-  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'new')`);
+async function getCampaign(id) {
+    return campaignOut(await db.get('SELECT * FROM campaigns WHERE id = $1', [id]));
+}
+async function getLead(id) {
+    return db.get('SELECT * FROM leads WHERE id = $1', [id]);
+}
+async function getLeadByPlace(cid, placeId) {
+    return db.get('SELECT * FROM leads WHERE campaign_id = $1 AND place_id = $2', [cid, placeId]);
+}
+async function emailAlreadySent(leadId) {
+    return !!(await db.get(
+        `SELECT 1 AS x FROM outreach_logs WHERE lead_id = $1 AND channel = 'email' AND status = 'sent' LIMIT 1`,
+        [leadId]
+    ));
+}
 
 // ---------- Campaigns ----------
-app.get('/api/campaigns', (req, res) => {
-    res.json(db.prepare('SELECT * FROM campaigns ORDER BY id DESC').all().map(campaignOut));
-});
+app.get('/api/campaigns', wrap(async (req, res) => {
+    const rows = await db.all('SELECT * FROM campaigns ORDER BY id DESC');
+    res.json(rows.map(campaignOut));
+}));
 
-app.post('/api/campaigns', (req, res) => {
+app.post('/api/campaigns', wrap(async (req, res) => {
     const b = req.body || {};
     if (!b.name) return res.status(400).json({ error: 'Product name is required' });
-    const r = db
-        .prepare('INSERT INTO campaigns (name, product_url, description, region, goal) VALUES (?, ?, ?, ?, ?)')
-        .run(b.name, b.product_url || '', b.description || '', b.region || '', b.goal || '');
-    res.json(getCampaign(r.lastInsertRowid));
-});
+    const row = await db.get(
+        'INSERT INTO campaigns (name, product_url, description, region, goal) VALUES ($1, $2, $3, $4, $5) RETURNING id',
+        [b.name, b.product_url || '', b.description || '', b.region || '', b.goal || '']
+    );
+    res.json(await getCampaign(row.id));
+}));
 
-app.put('/api/campaigns/:id', (req, res) => {
+app.put('/api/campaigns/:id', wrap(async (req, res) => {
     const b = req.body || {};
     if (!b.name) return res.status(400).json({ error: 'Product name is required' });
-    db.prepare('UPDATE campaigns SET name=?, product_url=?, description=?, region=?, goal=? WHERE id=?').run(
+    await db.run('UPDATE campaigns SET name=$1, product_url=$2, description=$3, region=$4, goal=$5 WHERE id=$6', [
         b.name,
         b.product_url || '',
         b.description || '',
         b.region || '',
         b.goal || '',
-        req.params.id
-    );
-    res.json(getCampaign(req.params.id));
-});
+        req.params.id,
+    ]);
+    res.json(await getCampaign(req.params.id));
+}));
 
 // ---------- Auto-ICP ----------
-app.post('/api/campaigns/:id/analyze', async (req, res) => {
-    const c = getCampaign(req.params.id);
+app.post('/api/campaigns/:id/analyze', wrap(async (req, res) => {
+    const c = await getCampaign(req.params.id);
     if (!c) return res.status(404).json({ error: 'Campaign not found' });
     try {
         log(c.id, `Analyzing ${c.product_url || '(no URL)'}…`);
@@ -91,21 +106,21 @@ app.post('/api/campaigns/:id/analyze', async (req, res) => {
         else log(c.id, 'Product URL unavailable. Using your description only.');
 
         const icp = await llm.analyzeICP({ campaign: c, siteText });
-        db.prepare('UPDATE campaigns SET icp_json=?, queries_json=? WHERE id=?').run(
+        await db.run('UPDATE campaigns SET icp_json=$1, queries_json=$2 WHERE id=$3', [
             JSON.stringify(icp),
             JSON.stringify(icp.targetNiches),
-            c.id
-        );
+            c.id,
+        ]);
         log(c.id, 'ICP generated. Review and save it before running discovery.');
-        res.json(getCampaign(c.id));
+        res.json(await getCampaign(c.id));
     } catch (e) {
         log(c.id, `ICP analysis failed: ${e.message}`);
         res.status(500).json({ error: e.message });
     }
-});
+}));
 
-app.put('/api/campaigns/:id/icp', (req, res) => {
-    const c = getCampaign(req.params.id);
+app.put('/api/campaigns/:id/icp', wrap(async (req, res) => {
+    const c = await getCampaign(req.params.id);
     if (!c) return res.status(404).json({ error: 'Campaign not found' });
     const b = req.body || {};
     const icp = {
@@ -115,17 +130,21 @@ app.put('/api/campaigns/:id/icp', (req, res) => {
         pitchAngle: b.pitchAngle || '',
     };
     const queries = (Array.isArray(b.queries) ? b.queries : []).map((q) => String(q).trim()).filter(Boolean).slice(0, 5);
-    db.prepare('UPDATE campaigns SET icp_json=?, queries_json=? WHERE id=?').run(JSON.stringify(icp), JSON.stringify(queries), c.id);
-    res.json(getCampaign(c.id));
-});
+    await db.run('UPDATE campaigns SET icp_json=$1, queries_json=$2 WHERE id=$3', [
+        JSON.stringify(icp),
+        JSON.stringify(queries),
+        c.id,
+    ]);
+    res.json(await getCampaign(c.id));
+}));
 
-// ---------- Discovery: start a fresh batch, or resume for "Find more" ----------
+// ---------- Discovery: fresh run, Find more, stop, logs ----------
 function newCursor(queries) {
     return { queries: [...queries], queryIndex: 0, started: false, pageToken: null, pagesFetched: 0, pending: [] };
 }
 
-function startRun(req, res, mode) {
-    const c = getCampaign(req.params.id);
+async function startRun(req, res, mode) {
+    const c = await getCampaign(req.params.id);
     if (!c) return res.status(404).json({ error: 'Campaign not found' });
     if (activeRuns.has(c.id)) return res.status(409).json({ error: 'Discovery is already running for this campaign' });
 
@@ -136,7 +155,8 @@ function startRun(req, res, mode) {
             return res.status(400).json({ error: 'Nothing more to fetch. Click Run all queries to start over.' });
         }
     } else {
-        const queries = Array.isArray(req.body?.queries) && req.body.queries.length ? req.body.queries.map(String) : c.queries;
+        const queries =
+            Array.isArray(req.body?.queries) && req.body.queries.length ? req.body.queries.map(String) : c.queries;
         if (!queries || !queries.length) return res.status(400).json({ error: 'No search queries. Generate or add an ICP first.' });
         cursor = newCursor(queries);
         cursors.set(c.id, cursor);
@@ -145,11 +165,11 @@ function startRun(req, res, mode) {
     const run = { stopRequested: false };
     activeRuns.set(c.id, run);
     res.status(202).json({ started: true, mode, queries: cursor.queries });
-    runDiscovery(c, cursor, run);
+    runDiscovery(c, cursor, run); // handles its own errors and cleanup
 }
 
-app.post('/api/campaigns/:id/discover', (req, res) => startRun(req, res, 'fresh'));
-app.post('/api/campaigns/:id/discover/more', (req, res) => startRun(req, res, 'more'));
+app.post('/api/campaigns/:id/discover', wrap((req, res) => startRun(req, res, 'fresh')));
+app.post('/api/campaigns/:id/discover/more', wrap((req, res) => startRun(req, res, 'more')));
 
 app.post('/api/campaigns/:id/discovery/stop', (req, res) => {
     const id = Number(req.params.id);
@@ -202,17 +222,17 @@ async function runDiscovery(c, cursor, run) {
 }
 
 // Leads saved earlier but never enriched or drafted (for example, after a stop).
-function leftoverLeads(c, limit) {
+async function leftoverLeads(c, limit) {
     const draftClause = c.icp ? "OR (status = 'enriched' AND email_body IS NULL)" : '';
-    return db
-        .prepare(`SELECT * FROM leads WHERE campaign_id = ? AND (status = 'new' ${draftClause}) ORDER BY id LIMIT ?`)
-        .all(c.id, limit);
+    return db.all(
+        `SELECT * FROM leads WHERE campaign_id = $1 AND (status = 'new' ${draftClause}) ORDER BY id LIMIT $2`,
+        [c.id, limit]
+    );
 }
 
-// Collects up to `limit` leads for this run: leftovers first, then new valid places.
-// Stops fetching as soon as the batch is full.
+// Collects up to `limit` leads: leftovers first, then new valid places. Stops fetching once full.
 async function collectBatch(c, cursor, run, limit) {
-    const batch = leftoverLeads(c, limit);
+    const batch = await leftoverLeads(c, limit);
     const stats = { saved: 0, dupes: 0, skipped: 0 };
 
     while (batch.length < limit && cursor.queryIndex < cursor.queries.length) {
@@ -221,12 +241,12 @@ async function collectBatch(c, cursor, run, limit) {
 
         // 1) Work through places already fetched from the last page.
         if (cursor.pending.length) {
-            const row = saveIfValid(c, q, cursor.pending.shift(), stats);
+            const row = await saveIfValid(c, q, cursor.pending.shift(), stats);
             if (row) batch.push(row);
             continue;
         }
 
-        // 2) Current query has no more pages: move to the next query.
+        // 2) This query has no more pages: move to the next query.
         if (cursor.started && !cursor.pageToken) {
             log(c.id, `Finished query "${q}".`);
             cursor.queryIndex++;
@@ -261,9 +281,9 @@ async function collectBatch(c, cursor, run, limit) {
     return batch;
 }
 
-// Applies the duplicate and quality filters, then saves. Returns the saved row or null.
-function saveIfValid(c, query, place, stats) {
-    if (getLeadByPlace(c.id, place.place_id)) {
+// Duplicate and quality filters, then save. Returns the saved row or null.
+async function saveIfValid(c, query, place, stats) {
+    if (await getLeadByPlace(c.id, place.place_id)) {
         stats.dupes++;
         return null;
     }
@@ -274,28 +294,34 @@ function saveIfValid(c, query, place, stats) {
         return null;
     }
     const phone = scraper.toE164(place);
-    const r = insertLead.run(
-        c.id,
-        place.place_id,
-        place.name,
-        place.address,
-        place.website,
-        phone,
-        phone ? phone.replace(/\D/g, '') : null,
-        place.rating,
-        place.review_count
+    const inserted = await db.get(
+        `INSERT INTO leads (campaign_id, place_id, name, address, website, phone, whatsapp_phone, rating, review_count, status)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'new')
+     ON CONFLICT (campaign_id, place_id) DO NOTHING
+     RETURNING id`,
+        [
+            c.id,
+            place.place_id,
+            place.name,
+            place.address,
+            place.website,
+            phone,
+            phone ? phone.replace(/\D/g, '') : null,
+            place.rating,
+            place.review_count,
+        ]
     );
-    if (!r.changes) {
+    if (!inserted) {
         stats.dupes++;
         return null;
     }
     stats.saved++;
-    return getLead(r.lastInsertRowid);
+    return getLead(inserted.id);
 }
 
 async function processLead(c, row, run) {
     try {
-        // Step 1: enrich (website, emails, summary). Stop is checked before each network step.
+        // Step 1: enrich. Stop is checked before each network step.
         if (row.status === 'new') {
             if (run.stopRequested) return;
 
@@ -314,155 +340,217 @@ async function processLead(c, row, run) {
             let site = { summary: '', emails: [] };
             if (website) site = await scraper.enrichWebsite(website);
 
-            db.prepare(`UPDATE leads SET website=?, emails=?, summary=?, status='enriched' WHERE id=?`).run(
+            await db.run(`UPDATE leads SET website=$1, emails=$2, summary=$3, status='enriched' WHERE id=$4`, [
                 website || row.website || null,
                 JSON.stringify(site.emails),
                 site.summary,
-                row.id
-            );
+                row.id,
+            ]);
             log(c.id, `Enriched ${row.name}: ${site.emails.length} email(s)${website ? '' : ' (no website)'}`);
-            row = getLead(row.id);
+            row = await getLead(row.id);
         }
 
         // Step 2: contact gate. No email and no phone means no LLM call.
         if (run.stopRequested) return;
         if (!hasContact(leadOut(row))) {
-            db.prepare(`UPDATE leads SET status='no_contact' WHERE id=?`).run(row.id);
+            await db.run(`UPDATE leads SET status='no_contact' WHERE id=$1`, [row.id]);
             log(c.id, `Skipped drafting for ${row.name} (no email or phone)`);
             return;
         }
 
-        // Step 3: draft (only if an ICP exists and no draft yet).
+        // Step 3: draft, only if an ICP exists and no draft yet.
         if (run.stopRequested) return;
         if (!c.icp || row.email_body) return;
 
         const d = await llm.draftOutreach({ icp: c.icp, campaign: c, lead: row, siteSummary: row.summary || '' });
-        db.prepare(`UPDATE leads SET email_subject=?, email_body=?, whatsapp_message=?, status='drafted' WHERE id=?`).run(
-            d.emailSubject,
-            d.emailBody,
-            d.whatsappMessage,
-            row.id
+        await db.run(
+            `UPDATE leads SET email_subject=$1, email_body=$2, whatsapp_message=$3, status='drafted' WHERE id=$4`,
+            [d.emailSubject, d.emailBody, d.whatsappMessage, row.id]
         );
         log(c.id, `Drafted outreach for ${row.name}`);
         await sleep(LLM_GAP_MS);
     } catch (e) {
         log(c.id, `Lead "${row.name}" error: ${e.message}`);
-        if (row.status === 'new') db.prepare(`UPDATE leads SET status='failed' WHERE id=?`).run(row.id);
+        if (row.status === 'new') await db.run(`UPDATE leads SET status='failed' WHERE id=$1`, [row.id]);
     }
 }
 
-// ---------- Leads & approval queue ----------
-app.get('/api/leads', (req, res) => {
+// ---------- Leads ----------
+app.get('/api/leads', wrap(async (req, res) => {
     const { campaign, status } = req.query;
-    let sql = 'SELECT * FROM leads WHERE 1=1';
-    const args = [];
+    const where = ['1=1'];
+    const params = [];
     if (campaign) {
-        sql += ' AND campaign_id = ?';
-        args.push(campaign);
+        params.push(Number(campaign));
+        where.push(`campaign_id = $${params.length}`);
     }
     if (status) {
         const list = String(status).split(',').filter((s) => LEAD_STATUSES.includes(s));
         if (list.length) {
-            sql += ` AND status IN (${list.map(() => '?').join(',')})`;
-            args.push(...list);
+            params.push(list);
+            where.push(`status = ANY($${params.length}::text[])`);
         }
     }
-    sql += ' ORDER BY id DESC LIMIT 500';
-    res.json(db.prepare(sql).all(...args).map(leadOut));
-});
+    const rows = await db.all(`SELECT * FROM leads WHERE ${where.join(' AND ')} ORDER BY id DESC LIMIT 500`, params);
+    res.json(rows.map(leadOut));
+}));
 
-app.put('/api/leads/:id', (req, res) => {
-    const lead = getLead(req.params.id);
+app.put('/api/leads/:id', wrap(async (req, res) => {
+    const lead = await getLead(req.params.id);
     if (!lead) return res.status(404).json({ error: 'Lead not found' });
     const b = req.body || {};
     if (b.status && !LEAD_STATUSES.includes(b.status)) return res.status(400).json({ error: 'Invalid status' });
-    db.prepare(
+    await db.run(
         `UPDATE leads SET
-       email_subject = COALESCE(?, email_subject),
-       email_body = COALESCE(?, email_body),
-       whatsapp_message = COALESCE(?, whatsapp_message),
-       status = COALESCE(?, status)
-     WHERE id = ?`
-    ).run(b.email_subject ?? null, b.email_body ?? null, b.whatsapp_message ?? null, b.status ?? null, lead.id);
-    res.json(leadOut(getLead(lead.id)));
-});
+       email_subject    = COALESCE($1::text, email_subject),
+       email_body       = COALESCE($2::text, email_body),
+       whatsapp_message = COALESCE($3::text, whatsapp_message),
+       status           = COALESCE($4::text, status)
+     WHERE id = $5`,
+        [b.email_subject ?? null, b.email_body ?? null, b.whatsapp_message ?? null, b.status ?? null, lead.id]
+    );
+    res.json(leadOut(await getLead(lead.id)));
+}));
 
-app.post('/api/leads/:id/send-email', (req, res) => {
-    const lead = getLead(req.params.id);
+// ---------- Approval Queue ----------
+// Returns each lead that still has at least one unsent channel, plus which channels are left.
+// A channel is "done" once outreach_logs records it: email with status 'sent', WhatsApp with 'opened' or 'sent'.
+app.get('/api/campaigns/:id/queue', wrap(async (req, res) => {
+    const campaignId = Number(req.params.id);
+    const leads = await db.all(
+        `SELECT * FROM leads WHERE campaign_id = $1 AND status = ANY($2::text[]) ORDER BY id DESC`,
+        [campaignId, QUEUE_STATUSES]
+    );
+    if (!leads.length) return res.json([]);
+
+    const ids = leads.map((l) => l.id);
+    const docs = await db.all(
+        `SELECT lead_id, channel FROM outreach_logs
+     WHERE lead_id = ANY($1::int[])
+       AND ((channel = 'email' AND status = 'sent')
+         OR (channel = 'whatsapp' AND status IN ('opened', 'sent')))`,
+        [ids]
+    );
+    const done = new Map();
+    for (const d of docs) {
+        if (!done.has(d.lead_id)) done.set(d.lead_id, new Set());
+        done.get(d.lead_id).add(d.channel);
+    }
+
+    const out = [];
+    for (const l of leads) {
+        const finished = done.get(l.id) || new Set();
+        const emails = parse(l.emails, []);
+        const emailOpen = emails.length > 0 && !!l.email_body && !finished.has('email');
+        const waOpen = !!l.whatsapp_phone && !!l.whatsapp_message && !finished.has('whatsapp');
+        if (!emailOpen && !waOpen) continue;
+        out.push({
+            ...leadOut(l),
+            channels: { email: emailOpen, whatsapp: waOpen },
+            emailQueued: mailer.isQueued(l.id),
+        });
+    }
+    res.json(out);
+}));
+
+app.post('/api/leads/:id/send-email', wrap(async (req, res) => {
+    const lead = await getLead(req.params.id);
     if (!lead) return res.status(404).json({ error: 'Lead not found' });
     if (!lead.email_body) return res.status(400).json({ error: 'No email draft to send' });
-    db.prepare(`UPDATE leads SET status='approved' WHERE id=?`).run(lead.id);
+    if (!parse(lead.emails, [])[0]) return res.status(400).json({ error: 'No email address on this lead' });
+    if (await emailAlreadySent(lead.id)) return res.status(409).json({ error: 'This email was already sent' });
+
+    await db.run(`UPDATE leads SET status='approved' WHERE id=$1 AND status IN ('drafted', 'failed', 'approved')`, [lead.id]);
     const position = mailer.enqueueEmail(lead.id, (m) => log(lead.campaign_id, m));
     res.json({ queued: true, position, dryRun: mailer.isDryRun() });
-});
+}));
 
-app.post('/api/leads/:id/whatsapp', (req, res) => {
-    const lead = getLead(req.params.id);
+// Builds the WhatsApp links. Nothing is logged here, so a blocked popup doesn't count as sent.
+app.post('/api/leads/:id/whatsapp', wrap(async (req, res) => {
+    const lead = await getLead(req.params.id);
     if (!lead) return res.status(404).json({ error: 'Lead not found' });
     if (!lead.whatsapp_phone) return res.status(400).json({ error: 'No valid phone number for WhatsApp' });
 
-    // Digits only, country code kept (for example 2348012345678).
     const digits = String(lead.whatsapp_phone).replace(/\D/g, '');
-    const message = lead.whatsapp_message || '';
-    const encoded = encodeURIComponent(message);
+    const encoded = encodeURIComponent(lead.whatsapp_message || '');
+    res.json({
+        links: {
+            mobile: `https://wa.me/${digits}?text=${encoded}`,
+            desktop: `https://web.whatsapp.com/send?phone=${digits}&text=${encoded}`,
+        },
+    });
+}));
 
-    // Both URLs are built here; the browser picks one based on the device.
-    const links = {
-        mobile: `https://wa.me/${digits}?text=${encoded}`,
-        desktop: `https://web.whatsapp.com/send?phone=${digits}&text=${encoded}`,
-    };
-
-    db.prepare(`UPDATE leads SET status='sent' WHERE id=?`).run(lead.id);
-    db.prepare(`INSERT INTO outreach_logs (lead_id, channel, status, detail) VALUES (?, 'whatsapp', 'opened', ?)`).run(
-        lead.id,
-        `Opened WhatsApp chat for +${digits}`
+// Called by the browser only after the WhatsApp window opened. Documents the action.
+app.post('/api/leads/:id/whatsapp-opened', wrap(async (req, res) => {
+    const lead = await getLead(req.params.id);
+    if (!lead) return res.status(404).json({ error: 'Lead not found' });
+    const digits = String(lead.whatsapp_phone || '').replace(/\D/g, '');
+    await db.run(
+        `INSERT INTO outreach_logs (lead_id, channel, status, detail) VALUES ($1, 'whatsapp', 'opened', $2)`,
+        [lead.id, `Opened WhatsApp chat for +${digits}`]
     );
     log(lead.campaign_id, `WhatsApp opened for ${lead.name}`);
-    res.json({ links });
-});
-
-app.post('/api/leads/:id/skip', (req, res) => {
-    const lead = getLead(req.params.id);
-    if (!lead) return res.status(404).json({ error: 'Lead not found' });
-    db.prepare(`UPDATE leads SET status='skipped' WHERE id=?`).run(lead.id);
     res.json({ ok: true });
-});
+}));
+
+app.post('/api/leads/:id/skip', wrap(async (req, res) => {
+    const lead = await getLead(req.params.id);
+    if (!lead) return res.status(404).json({ error: 'Lead not found' });
+    await db.run(`UPDATE leads SET status='skipped' WHERE id=$1`, [lead.id]);
+    res.json({ ok: true });
+}));
 
 // ---------- Analytics & config ----------
-app.get('/api/campaigns/:id/stats', (req, res) => {
-    const rows = db
-        .prepare('SELECT status, COUNT(*) AS n FROM leads WHERE campaign_id=? GROUP BY status')
-        .all(req.params.id);
+app.get('/api/campaigns/:id/stats', wrap(async (req, res) => {
+    const rows = await db.all(
+        'SELECT status, COUNT(*)::int AS n FROM leads WHERE campaign_id = $1 GROUP BY status',
+        [req.params.id]
+    );
     const byStatus = Object.fromEntries(rows.map((r) => [r.status, r.n]));
-    const history = db
-        .prepare(
-            `SELECT l.name, l.emails, ol.channel, ol.status, ol.detail, ol.created_at
-       FROM outreach_logs ol JOIN leads l ON l.id = ol.lead_id
-       WHERE l.campaign_id = ? ORDER BY ol.id DESC LIMIT 100`
-        )
-        .all(req.params.id);
+    const history = await db.all(
+        `SELECT l.name, ol.channel, ol.status, ol.detail, ol.created_at
+     FROM outreach_logs ol
+     JOIN leads l ON l.id = ol.lead_id
+     WHERE l.campaign_id = $1
+     ORDER BY ol.id DESC
+     LIMIT 100`,
+        [req.params.id]
+    );
     res.json({ byStatus, history });
-});
+}));
 
-app.get('/api/config', (req, res) => {
+app.get('/api/config', wrap(async (req, res) => {
     res.json({
         dryRun: mailer.isDryRun(),
         dailyLimit: Number(process.env.DAILY_EMAIL_LIMIT || 25),
-        sentToday: mailer.sentToday(),
-        llmProviders: require('./services/llmService').availableProviders(),
+        sentToday: await mailer.sentToday(),
+        llmProviders: llm.availableProviders(),
         placesConfigured: !!(process.env.GOOGLE_MAPS_API_KEY || process.env.GOOGLE_PLACES_API_KEY),
         smtpConfigured: !!process.env.SMTP_HOST,
         serperConfigured: Object.keys(process.env).some((k) => /^SERPER_API_KEY(_\d+)?$/.test(k) && process.env[k]),
         maxLeadsPerRun: MAX_LEADS_PER_RUN,
-    });
-});
+        mail: mailer.mailStatus(),
+        database: 'postgres',
+    }));
+}));
 
+// Final error handler. Must come after all routes.
 app.use((err, req, res, next) => {
     console.error(err);
     res.status(500).json({ error: err.message });
 });
 
-app.listen(PORT, HOST, () => {
-    console.log(`PrimeReach running on port ${PORT} (bound to ${HOST})`);
-    console.log(`Mode: ${mailer.isDryRun() ? 'DRY RUN (no emails sent)' : 'LIVE'}`);
+// Tables must exist before the server accepts requests.
+async function start() {
+    await db.init();
+    app.listen(PORT, HOST, () => {
+        console.log(`PrimeReach running on port ${PORT} (bound to ${HOST})`);
+        console.log(`Mode: ${mailer.isDryRun() ? 'DRY RUN (no emails sent)' : 'LIVE'}`);
+    });
+}
+
+start().catch((err) => {
+    console.error('[startup] failed:', err.message);
+    process.exit(1);
 });
