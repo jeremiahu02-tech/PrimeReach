@@ -14,6 +14,7 @@ let hasRunNow = false;
 let leadFilter = 'all';   // 'all' | 'contact'
 let leadCache = [];
 let queueLeads = new Map(); // lead id (string) -> lead, for the current approval queue
+const emailInFlight = new Set(); // lead ids with an email request currently underway
 
 async function api(path, opts = {}) {
     const res = await fetch(path, {
@@ -329,25 +330,48 @@ async function loadQueue() {
         return;
     }
     box.innerHTML = leads
-        .map(
-            (l) => `
+        .map((l) => {
+            const noEmail = !l.emails.length;
+            const queued = l.status === 'approved';
+            const emailLabel = queued ? 'Queued ✓' : 'Approve &amp; Send Email';
+            const emailAttrs = noEmail
+                ? 'disabled title="No email found"'
+                : queued
+                    ? 'disabled title="Already in the send queue"'
+                    : '';
+            return `
     <div class="card" data-card="${l.id}">
       <div class="meta"><strong>${esc(l.name)}</strong> · ${esc(l.emails[0] || 'no email')} · ${esc(l.phone || 'no phone')}</div>
       <label>Subject <input class="subj" value="${esc(l.email_subject)}" /></label>
       <label>Email body <textarea class="body" rows="6">${esc(l.email_body)}</textarea></label>
       <label>WhatsApp message <textarea class="wa" rows="3">${esc(l.whatsapp_message)}</textarea></label>
       <div class="actions">
-        <button class="primary" data-act="email" ${l.emails.length ? '' : 'disabled title="No email found"'}>Approve &amp; Send Email</button>
+        <button class="primary" data-act="email" data-no-email="${noEmail ? 1 : 0}" ${emailAttrs}>${emailLabel}</button>
         <button class="ok" data-act="wa" ${l.whatsapp_message && (l.whatsapp_phone || l.phone) ? '' : 'disabled title="No phone number"'}>Open WhatsApp</button>
         <button class="danger" data-act="skip">Skip</button>
       </div>
-    </div>`
-        )
+    </div>`;
+        })
         .join('');
 
     box.querySelectorAll('[data-act]').forEach((btn) => {
         btn.onclick = () => queueAction(btn.closest('[data-card]').dataset.card, btn.dataset.act, btn);
     });
+}
+
+// Email button states: idle (clickable), sending (in flight), queued (waiting on the server).
+function setEmailButton(btn, state) {
+    const noEmail = btn.dataset.noEmail === '1';
+    if (state === 'sending') {
+        btn.textContent = 'Sending…';
+        btn.disabled = true;
+    } else if (state === 'queued') {
+        btn.textContent = 'Queued ✓';
+        btn.disabled = true;
+    } else {
+        btn.textContent = 'Approve & Send Email';
+        btn.disabled = noEmail;
+    }
 }
 
 // ---------- WhatsApp URL resolution ----------
@@ -401,27 +425,46 @@ async function queueAction(id, action, btn) {
         return loadQueue();
     }
 
-    btn.disabled = true;
-    await run(async () => {
-        // Save inline edits first, so the WhatsApp link uses the latest message.
-        await api(`/api/leads/${id}`, { method: 'PUT', body: edits });
+    if (action === 'email') {
+        // Block repeat clicks before the request even starts.
+        if (emailInFlight.has(String(id))) return;
+        emailInFlight.add(String(id));
+        setEmailButton(btn, 'sending');
 
-        if (action === 'email') {
+        let queued = false;
+        try {
+            await api(`/api/leads/${id}`, { method: 'PUT', body: edits });
             const r = await api(`/api/leads/${id}/send-email`, { method: 'POST' });
+            queued = true;
             toast(r.dryRun ? 'Dry run: simulated send queued' : `Email queued (position ${r.position})`);
-            loadQueue();
-        } else if (action === 'wa') {
+        } catch (e) {
+            toast(e.message, true);
+        } finally {
+            emailInFlight.delete(String(id));
+            if (queued) {
+                setEmailButton(btn, 'queued');
+                loadQueue(); // the server now reports this lead as approved, which keeps it Queued
+            } else {
+                setEmailButton(btn, 'idle'); // failed: let the user retry cleanly
+            }
+        }
+        return;
+    }
+
+    if (action === 'wa') {
+        btn.disabled = true;
+        await run(async () => {
+            // Save inline edits first, so the WhatsApp link uses the latest message.
+            await api(`/api/leads/${id}`, { method: 'PUT', body: edits });
             const r = await api(`/api/leads/${id}/whatsapp`, { method: 'POST' });
             const urls = resolveWhatsAppUrls(r, lead, edits.whatsapp_message);
             if (!urls) throw new Error('No phone number for this lead, so WhatsApp cannot be opened.');
             const url = IS_MOBILE ? urls.mobile : urls.desktop;
-            if (openWhatsApp(url)) {
-                toast('WhatsApp opened. Press send there.');
-            }
+            if (openWhatsApp(url)) toast('WhatsApp opened. Press send there.');
             loadQueue();
-        }
-    });
-    btn.disabled = false;
+        });
+        btn.disabled = false;
+    }
 }
 
 // ---------- Analytics ----------

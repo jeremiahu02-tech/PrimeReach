@@ -400,14 +400,25 @@ app.post('/api/leads/:id/whatsapp', (req, res) => {
     const lead = getLead(req.params.id);
     if (!lead) return res.status(404).json({ error: 'Lead not found' });
     if (!lead.whatsapp_phone) return res.status(400).json({ error: 'No valid phone number for WhatsApp' });
-    const link = scraper.waLink(`+${lead.whatsapp_phone}`, lead.whatsapp_message || '');
+
+    // Digits only, country code kept (for example 2348012345678).
+    const digits = String(lead.whatsapp_phone).replace(/\D/g, '');
+    const message = lead.whatsapp_message || '';
+    const encoded = encodeURIComponent(message);
+
+    // Both URLs are built here; the browser picks one based on the device.
+    const links = {
+        mobile: `https://wa.me/${digits}?text=${encoded}`,
+        desktop: `https://web.whatsapp.com/send?phone=${digits}&text=${encoded}`,
+    };
+
     db.prepare(`UPDATE leads SET status='sent' WHERE id=?`).run(lead.id);
     db.prepare(`INSERT INTO outreach_logs (lead_id, channel, status, detail) VALUES (?, 'whatsapp', 'opened', ?)`).run(
         lead.id,
-        `Opened WhatsApp chat for +${lead.whatsapp_phone}`
+        `Opened WhatsApp chat for +${digits}`
     );
     log(lead.campaign_id, `WhatsApp opened for ${lead.name}`);
-    res.json({ link });
+    res.json({ links });
 });
 
 app.post('/api/leads/:id/skip', (req, res) => {
