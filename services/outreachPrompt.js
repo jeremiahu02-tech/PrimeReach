@@ -10,6 +10,7 @@ Rules:
 - Banned bot/AI phrases: "I hope this finds you well", "I am reaching out to introduce", "streamline", "revolutionize", "game-changer", "elevate", "synergy", "Reply yes", "Reply YES or NO", "act now", "limited offer", "guarantee", "free", "click here", "urgent".
 - Never end with a bot command like "Reply yes if interested" or a rigid yes/no prompt. Always end with a natural, open-ended question a real business owner would actually answer (e.g., "How do you currently reconcile your daily cash and POS totals?" or "Would you be open to a quick 2-minute walkthrough?").
 - No placeholders such as [Name]. Sign off naturally with the product name only.
+- Never use em-dashes (—), en-dashes (–), double hyphens (--), or underscores (_) anywhere in the subject, email body, or WhatsApp message; use standard commas or periods instead.
 - Respond ONLY with a JSON object with keys emailSubject, emailBody, whatsappMessage.`;
 
     const user = `Our product: ${campaign.name} (${campaign.product_url || 'no URL'})

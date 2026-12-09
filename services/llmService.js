@@ -167,7 +167,7 @@ async function completeJSON(system, user) {
 
 async function analyzeICP({ campaign, siteText }) {
     const system =
-        'You are a B2B go-to-market strategist. Respond ONLY with a valid JSON object. No prose, no markdown.';
+        'You are a B2B go-to-market strategist. Respond ONLY with a valid JSON object. No prose, no markdown. Never use em-dashes (—), en-dashes (–), double hyphens (--), underscores (_), or bracketed placeholders like [Owner] or [Name].';
     const user = `Product: ${campaign.name}
 URL: ${campaign.product_url}
 Description: ${campaign.description}
@@ -177,19 +177,22 @@ Website text (may be empty):
 ${siteText || '(unavailable, rely on the description)'}
 
 Return JSON with exactly these keys:
-"valueProposition": string, 1-2 sentences.
+"valueProposition": string, 1-2 sentences, no em-dashes, double hyphens, or underscores.
 "targetNiches": array of 3-5 Google Maps search queries combining a business type with the location, e.g. "retail stores in Lagos, Nigeria".
 "painPoints": array of 3-5 strings describing prospects' problems this product solves.
-"pitchAngle": string, one sentence outreach angle.`;
+"pitchAngle": string, one conversational sentence with no placeholders like [Owner] and no em-dashes (—), double hyphens (--), or underscores (_).`;
 
     const r = await completeJSON(system, user);
+    const cleanText = (s) => String(s || '').replace(/\s*[—–]\s*|--|_/g, ', ').replace(/\s{2,}/g, ' ').trim();
+
     return {
-        valueProposition: String(r.valueProposition || ''),
+        valueProposition: cleanText(r.valueProposition),
         targetNiches: (r.targetNiches || []).map(String).filter(Boolean).slice(0, 5),
-        painPoints: (r.painPoints || []).map(String).slice(0, 5),
-        pitchAngle: String(r.pitchAngle || ''),
+        painPoints: (r.painPoints || []).map(cleanText).slice(0, 5),
+        pitchAngle: cleanText(r.pitchAngle),
     };
 }
+
 
 async function draftOutreach({ icp, campaign, lead, siteSummary }) {
     const { system, user } = require('./outreachPrompt').buildDraftPrompt({ icp, campaign, lead, siteSummary });
