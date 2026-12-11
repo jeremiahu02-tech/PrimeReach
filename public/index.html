@@ -1,11 +1,13 @@
 <!DOCTYPE html>
 <html lang="en">
+
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>PrimeReach</title>
   <link rel="stylesheet" href="styles.css" />
 </head>
+
 <body>
   <header class="topbar">
     <div class="brand">Prime<span>Reach</span></div>
@@ -33,7 +35,22 @@
           <label>Short description <textarea id="cDesc" rows="3"></textarea></label>
           <label>Target region <input id="cRegion" placeholder="Ibadan, Nigeria" /></label>
           <label>Outbound goal <input id="cGoal" placeholder="Sell shop management software" /></label>
-          <div class="row">
+
+          <div class="pitch-block" style="margin-top:12px">
+            <div class="row between">
+              <span class="hint"><strong>Pitch rules / style prompt</strong></span>
+              <button id="btnResetPitch" type="button">Reset to default</button>
+            </div>
+            <textarea id="cPitch" rows="7" maxlength="1200"
+              placeholder="How should drafts sound? Example: sign off as your name, mention where you are based, and end with a question about their busiest day."></textarea>
+            <div class="row between">
+              <span class="hint">WhatsApp: 25-45 words | Email: 75-105 words</span>
+              <span id="pitchCount" class="hint">0 / 1200</span>
+            </div>
+            <span class="hint">Include URLs or write Required: "exact phrase" to check drafts.</span>
+          </div>
+
+          <div class="row" style="margin-top:12px">
             <button id="btnSaveCampaign" class="primary">Save campaign</button>
             <button id="btnNewCampaign">New</button>
           </div>
@@ -110,7 +127,8 @@
 
     <!-- Approval Queue -->
     <section id="tab-queue" class="tab hidden">
-      <p class="hint">Review each draft, edit inline, then send by email or open WhatsApp. Edits are saved before any action.</p>
+      <p class="hint">Review each draft, edit inline, then send by email or open WhatsApp. Edits are saved before any
+        action.</p>
       <div id="queue" class="queue"></div>
     </section>
 
@@ -121,7 +139,15 @@
         <h3>Outreach history</h3>
         <div class="table-wrap">
           <table>
-            <thead><tr><th>When</th><th>Lead</th><th>Channel</th><th>Result</th><th>Detail</th></tr></thead>
+            <thead>
+              <tr>
+                <th>When</th>
+                <th>Lead</th>
+                <th>Channel</th>
+                <th>Result</th>
+                <th>Detail</th>
+              </tr>
+            </thead>
             <tbody id="historyRows"></tbody>
           </table>
         </div>
@@ -132,4 +158,5 @@
   <div id="toast" class="toast"></div>
   <script src="app.js"></script>
 </body>
+
 </html>

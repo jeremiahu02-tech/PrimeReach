@@ -7,6 +7,13 @@ const scraper = require('./services/scraperService');
 const llm = require('./services/llmService');
 const mailer = require('./services/mailerService');
 const { isScrapableWebsite, checkPlace, skipLogLine, hasContact } = require('./services/leadFilters');
+const {
+    MAX_PITCH_RULES,
+    DEFAULT_PITCH_RULES,
+    validatePitchRulesInput,
+    effectivePitchRules,
+    findWarnings,
+} = require('./services/outreachPrompt');
 
 const app = express();
 app.use(express.json({ limit: '1mb' }));
@@ -45,7 +52,8 @@ const parse = (s, fallback) => {
         return fallback;
     }
 };
-const campaignOut = (c) => (c ? { ...c, icp: parse(c.icp_json, null), queries: parse(c.queries_json, []) } : null);
+const campaignOut = (c) =>
+    c ? { ...c, pitch_rules: c.pitch_rules || '', icp: parse(c.icp_json, null), queries: parse(c.queries_json, []) } : null;
 const leadOut = (l) => (l ? { ...l, emails: parse(l.emails, []) } : null);
 
 async function getCampaign(id) {
@@ -70,12 +78,23 @@ app.get('/api/campaigns', wrap(async (req, res) => {
     res.json(rows.map(campaignOut));
 }));
 
+app.get('/api/campaigns/:id', wrap(async (req, res) => {
+    const c = await getCampaign(req.params.id);
+    if (!c) return res.status(404).json({ error: 'Campaign not found' });
+    res.json(c);
+}));
+
 app.post('/api/campaigns', wrap(async (req, res) => {
     const b = req.body || {};
     if (!b.name) return res.status(400).json({ error: 'Product name is required' });
+
+    const pitch = validatePitchRulesInput(b.pitch_rules ?? b.pitchRules);
+    if (!pitch.ok) return res.status(400).json({ error: pitch.error });
+
     const row = await db.get(
-        'INSERT INTO campaigns (name, product_url, description, region, goal) VALUES ($1, $2, $3, $4, $5) RETURNING id',
-        [b.name, b.product_url || '', b.description || '', b.region || '', b.goal || '']
+        `INSERT INTO campaigns (name, product_url, description, region, goal, pitch_rules)
+         VALUES ($1, $2, $3, $4, $5, $6) RETURNING id`,
+        [b.name, b.product_url || '', b.description || '', b.region || '', b.goal || '', pitch.value]
     );
     res.json(await getCampaign(row.id));
 }));
@@ -83,14 +102,23 @@ app.post('/api/campaigns', wrap(async (req, res) => {
 app.put('/api/campaigns/:id', wrap(async (req, res) => {
     const b = req.body || {};
     if (!b.name) return res.status(400).json({ error: 'Product name is required' });
-    await db.run('UPDATE campaigns SET name=$1, product_url=$2, description=$3, region=$4, goal=$5 WHERE id=$6', [
-        b.name,
-        b.product_url || '',
-        b.description || '',
-        b.region || '',
-        b.goal || '',
-        req.params.id,
-    ]);
+
+    const existing = await getCampaign(req.params.id);
+    if (!existing) return res.status(404).json({ error: 'Campaign not found' });
+
+    // If pitch rules are omitted from the request, keep the saved value.
+    let pitchValue = existing.pitch_rules || '';
+    const raw = b.pitch_rules ?? b.pitchRules;
+    if (raw !== undefined && raw !== null) {
+        const pitch = validatePitchRulesInput(raw);
+        if (!pitch.ok) return res.status(400).json({ error: pitch.error });
+        pitchValue = pitch.value;
+    }
+
+    await db.run(
+        `UPDATE campaigns SET name=$1, product_url=$2, description=$3, region=$4, goal=$5, pitch_rules=$6 WHERE id=$7`,
+        [b.name, b.product_url || '', b.description || '', b.region || '', b.goal || '', pitchValue, req.params.id]
+    );
     res.json(await getCampaign(req.params.id));
 }));
 
@@ -362,12 +390,13 @@ async function processLead(c, row, run) {
         if (run.stopRequested) return;
         if (!c.icp || row.email_body) return;
 
+        // Same pipeline as single-lead regeneration: locked prompt, rules, then validation.
         const d = await llm.draftOutreach({ icp: c.icp, campaign: c, lead: row, siteSummary: row.summary || '' });
         await db.run(
             `UPDATE leads SET email_subject=$1, email_body=$2, whatsapp_message=$3, status='drafted' WHERE id=$4`,
             [d.emailSubject, d.emailBody, d.whatsappMessage, row.id]
         );
-        log(c.id, `Drafted outreach for ${row.name}`);
+        log(c.id, `Drafted outreach for ${row.name}${d.warnings.length ? ` (${d.warnings.length} check(s) to review)` : ''}`);
         await sleep(LLM_GAP_MS);
     } catch (e) {
         log(c.id, `Lead "${row.name}" error: ${e.message}`);
@@ -412,11 +441,44 @@ app.put('/api/leads/:id', wrap(async (req, res) => {
     res.json(leadOut(await getLead(lead.id)));
 }));
 
+// Regenerates one lead's draft through the same pipeline as bulk drafting.
+app.post('/api/leads/:id/regenerate', wrap(async (req, res) => {
+    const lead = await getLead(req.params.id);
+    if (!lead) return res.status(404).json({ error: 'Lead not found' });
+
+    const c = await getCampaign(lead.campaign_id);
+    if (!c || !c.icp) {
+        return res.status(400).json({ error: 'Run the ICP Analyzer for this campaign before regenerating drafts.' });
+    }
+    if (mailer.isQueued(lead.id)) {
+        return res.status(409).json({ error: 'This email is waiting in the send queue. Wait for it to send first.' });
+    }
+    if (await emailAlreadySent(lead.id)) {
+        return res.status(409).json({ error: 'The email was already sent, so this draft cannot be replaced.' });
+    }
+
+    try {
+        const d = await llm.draftOutreach({ icp: c.icp, campaign: c, lead, siteSummary: lead.summary || '' });
+        await db.run(
+            `UPDATE leads SET email_subject=$1, email_body=$2, whatsapp_message=$3,
+         status = CASE WHEN status IN ('approved', 'sent') THEN status ELSE 'drafted' END
+       WHERE id=$4`,
+            [d.emailSubject, d.emailBody, d.whatsappMessage, lead.id]
+        );
+        log(c.id, `Regenerated draft for ${lead.name}${d.warnings.length ? ` (${d.warnings.length} check(s) to review)` : ''}`);
+        res.json({ lead: leadOut(await getLead(lead.id)), warnings: d.warnings });
+    } catch (e) {
+        log(c.id, `Regenerate failed for ${lead.name}: ${e.message}`);
+        res.status(500).json({ error: e.message });
+    }
+}));
+
 // ---------- Approval Queue ----------
 // Returns each lead that still has at least one unsent channel, plus which channels are left.
 // A channel is "done" once outreach_logs records it: email with status 'sent', WhatsApp with 'opened' or 'sent'.
 app.get('/api/campaigns/:id/queue', wrap(async (req, res) => {
     const campaignId = Number(req.params.id);
+    const campaign = await getCampaign(campaignId);
     const leads = await db.all(
         `SELECT * FROM leads WHERE campaign_id = $1 AND status = ANY($2::text[]) ORDER BY id DESC`,
         [campaignId, QUEUE_STATUSES]
@@ -437,6 +499,7 @@ app.get('/api/campaigns/:id/queue', wrap(async (req, res) => {
         done.get(d.lead_id).add(d.channel);
     }
 
+    const rules = effectivePitchRules(campaign);
     const out = [];
     for (const l of leads) {
         const finished = done.get(l.id) || new Set();
@@ -448,6 +511,10 @@ app.get('/api/campaigns/:id/queue', wrap(async (req, res) => {
             ...leadOut(l),
             channels: { email: emailOpen, whatsapp: waOpen },
             emailQueued: mailer.isQueued(l.id),
+            warnings: findWarnings(
+                { emailSubject: l.email_subject, emailBody: l.email_body, whatsappMessage: l.whatsapp_message },
+                rules
+            ),
         });
     }
     res.json(out);
@@ -532,9 +599,10 @@ app.get('/api/config', wrap(async (req, res) => {
         maxLeadsPerRun: MAX_LEADS_PER_RUN,
         mail: mailer.mailStatus(),
         database: 'postgres',
+        defaultPitchRules: DEFAULT_PITCH_RULES,
+        pitchRulesMaxLength: MAX_PITCH_RULES,
     });
 }));
-
 
 // Final error handler. Must come after all routes.
 app.use((err, req, res, next) => {

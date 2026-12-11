@@ -1,4 +1,5 @@
 const axios = require('axios');
+const { buildDraftPrompt, validateDraftAgainstRules } = require('./outreachPrompt');
 
 // ---------- Key pool ----------
 // Collects PREFIX_KEY_1..N (numbered) plus a single fallback variable.
@@ -195,14 +196,17 @@ Return JSON with exactly these keys:
 
 
 async function draftOutreach({ icp, campaign, lead, siteSummary }) {
-    const { system, user } = require('./outreachPrompt').buildDraftPrompt({ icp, campaign, lead, siteSummary });
+    // Locked system prompt, rules passed in <user_pitch_rules>, then cleaned and checked.
+    const { system, user, pitchRules } = buildDraftPrompt({ icp, campaign, lead, siteSummary });
 
     const r = await completeJSON(system, user);
-    return {
+    const draft = {
         emailSubject: String(r.emailSubject || '').slice(0, 120),
         emailBody: String(r.emailBody || ''),
         whatsappMessage: String(r.whatsappMessage || ''),
     };
+    // Returns { emailSubject, emailBody, whatsappMessage, warnings }.
+    return validateDraftAgainstRules(draft, pitchRules);
 }
 
 module.exports = { analyzeICP, draftOutreach, availableProviders };

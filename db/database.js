@@ -45,8 +45,11 @@ const SCHEMA = [
     goal          TEXT,
     icp_json      TEXT,
     queries_json  TEXT,
+    pitch_rules   TEXT,
     created_at    TIMESTAMPTZ DEFAULT NOW()
   )`,
+  // Upgrades campaigns tables created before pitch rules existed. Existing rows are kept.
+  `ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS pitch_rules TEXT`,
   `CREATE TABLE IF NOT EXISTS leads (
     id               SERIAL PRIMARY KEY,
     campaign_id      INTEGER NOT NULL REFERENCES campaigns(id) ON DELETE CASCADE,
@@ -81,7 +84,7 @@ const SCHEMA = [
   `CREATE INDEX IF NOT EXISTS idx_logs_lead_channel ON outreach_logs(lead_id, channel)`,
 ];
 
-// Creates tables and indexes if they don't exist. Safe to run on every start.
+// Creates tables, adds missing columns, and creates indexes. Safe to run on every start.
 async function init() {
   for (const stmt of SCHEMA) await pool.query(stmt);
   console.log('[db] PostgreSQL schema ready');

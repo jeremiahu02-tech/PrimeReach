@@ -5,6 +5,10 @@ const esc = (s) =>
 const IS_MOBILE = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
 const WHATSAPP_TAB = 'primereach_whatsapp';
 const CHAN_STYLE = 'border-top:1px solid var(--border);padding-top:12px;margin-top:12px';
+const WARN_STYLE =
+    'display:flex;gap:8px;align-items:flex-start;flex-wrap:wrap;font-size:12px;color:var(--warn);' +
+    'background:rgba(245,181,70,0.08);border:1px solid rgba(245,181,70,0.35);border-radius:8px;padding:6px 10px;margin:8px 0';
+const PITCH_MAX = 1200;
 
 let campaigns = [];
 let cur = null;
@@ -17,6 +21,8 @@ let leadCache = [];
 let queueLeads = new Map();   // lead id (string) -> queue item
 let queueSig = '';            // signature of the last rendered queue, to avoid needless redraws
 let queueHasQueued = false;   // true while any email is waiting to send
+let freshDraftsPending = false; // set after a regenerate, so the new text is not overwritten by old edits
+let defaultPitchRules = '';   // loaded from /api/config
 const emailInFlight = new Set();
 
 async function api(path, opts = {}) {
@@ -74,6 +80,8 @@ async function loadConfig() {
     badge.textContent = c.dryRun ? 'DRY RUN' : 'LIVE SENDING';
     badge.className = 'badge ' + (c.dryRun ? 'dry' : 'live');
     badge.title = `Sent today: ${c.sentToday}/${c.dailyLimit} · LLMs: ${c.llmProviders.join(', ') || 'none'}`;
+    defaultPitchRules = c.defaultPitchRules || '';
+    renderPitch();
 }
 
 // ---------- Campaigns ----------
@@ -96,6 +104,7 @@ function selectCampaign(id) {
     leadCache = [];
     queueSig = '';
     renderCampaign();
+    renderPitch();
     renderQueries();
     loadActiveTab();
     pollLogs();
@@ -115,6 +124,26 @@ function renderCampaign() {
     $('#icpQueries').value = (c.queries || []).join('\n');
     $('#btnAnalyze').disabled = !cur;
     $('#btnSaveIcp').disabled = !cur;
+}
+
+// Shows the campaign's saved pitch rules, or the neutral default when blank.
+function renderPitch() {
+    const saved = (cur?.pitch_rules || '').trim();
+    $('#cPitch').value = saved || defaultPitchRules;
+    updatePitchCount();
+}
+
+function updatePitchCount() {
+    const len = $('#cPitch').value.length;
+    $('#pitchCount').textContent = `${len} / ${PITCH_MAX}`;
+    $('#pitchCount').style.color = len >= PITCH_MAX ? 'var(--warn)' : '';
+}
+
+// Saves the default as an empty value, so future default improvements still apply.
+function pitchForSave() {
+    const norm = (s) => String(s || '').replace(/\r\n?/g, '\n').trim();
+    const text = norm($('#cPitch').value);
+    return text === norm(defaultPitchRules) ? '' : text;
 }
 
 function renderQueries() {
@@ -159,8 +188,16 @@ $('#btnNewCampaign').onclick = () => {
     hasRunNow = false;
     setRunning(false);
     renderCampaign();
+    renderPitch();
     renderQueries();
     $('#cName').focus();
+};
+
+$('#cPitch').oninput = updatePitchCount;
+$('#btnResetPitch').onclick = () => {
+    $('#cPitch').value = defaultPitchRules;
+    updatePitchCount();
+    toast('Pitch rules reset to the default. Save the campaign to keep it.');
 };
 
 $('#btnSaveCampaign').onclick = () =>
@@ -171,6 +208,7 @@ $('#btnSaveCampaign').onclick = () =>
             description: $('#cDesc').value.trim(),
             region: $('#cRegion').value.trim(),
             goal: $('#cGoal').value.trim(),
+            pitch_rules: pitchForSave(),
         };
         const saved = await api(cur ? `/api/campaigns/${cur.id}` : '/api/campaigns', {
             method: cur ? 'PUT' : 'POST',
@@ -334,7 +372,17 @@ async function loadQueue() {
     queueHasQueued = leads.some((l) => l.emailQueued);
 
     const sig = JSON.stringify(
-        leads.map((l) => [l.id, l.channels.email, l.channels.whatsapp, l.emailQueued, emailInFlight.has(String(l.id))])
+        leads.map((l) => [
+            l.id,
+            l.channels.email,
+            l.channels.whatsapp,
+            l.emailQueued,
+            emailInFlight.has(String(l.id)),
+            l.email_subject,
+            l.email_body,
+            l.whatsapp_message,
+            (l.warnings || []).join('|'),
+        ])
     );
     if (sig === queueSig) return;
     queueSig = sig;
@@ -369,12 +417,23 @@ function renderQueue(leads) {
         box.innerHTML = '<p class="hint">Nothing waiting for review. Run discovery to generate drafts.</p>';
         return;
     }
-    const saved = captureDrafts();
+    // After a regenerate, show the new draft instead of restoring the old unsaved edits.
+    const saved = freshDraftsPending ? null : captureDrafts();
     box.innerHTML = leads.map(cardHtml).join('');
-    restoreDrafts(saved);
+    if (saved) restoreDrafts(saved);
     box.querySelectorAll('[data-act]').forEach((btn) => {
         btn.onclick = () => queueAction(btn.closest('[data-card]').dataset.card, btn.dataset.act, btn);
     });
+}
+
+// Amber note listing anything to check before sending (missing link, phrase, or cleaned text).
+function warningHtml(l) {
+    const w = l.warnings || [];
+    if (!w.length) return '';
+    return `<div class="warn" title="${esc(w.join('\n'))}" style="${WARN_STYLE}">
+        <strong>Check before sending:</strong>
+        <span>${w.map((x) => esc(x)).join(' · ')}</span>
+      </div>`;
 }
 
 function cardHtml(l) {
@@ -404,12 +463,17 @@ function cardHtml(l) {
       </div>`;
     }
 
+    const regenDisabled = l.emailQueued || busy ? 'disabled' : '';
     return `
     <div class="card" data-card="${id}">
       <div class="meta"><strong>${esc(l.name)}</strong> · ${esc(l.address || '')}</div>
+      ${warningHtml(l)}
       ${emailBlock}
       ${waBlock}
-      <div class="actions"><button class="danger" data-act="skip">Skip lead</button></div>
+      <div class="actions">
+        <button data-act="regen" ${regenDisabled}>Regenerate draft</button>
+        <button class="danger" data-act="skip">Skip lead</button>
+      </div>
     </div>`;
 }
 
@@ -424,6 +488,25 @@ async function queueAction(id, action, btn) {
     }
     if (action === 'email') return sendEmailAction(id, card, btn);
     if (action === 'wa') return openWhatsAppAction(id, lead, card, btn);
+    if (action === 'regen') return regenerateAction(id, btn);
+}
+
+// Runs the same drafting pipeline as bulk drafting: locked prompt, pitch rules, then checks.
+async function regenerateAction(id, btn) {
+    if (!confirm('Regenerate replaces the current email and WhatsApp text with a new draft. Continue?')) return;
+    btn.disabled = true;
+    btn.textContent = 'Regenerating…';
+    try {
+        const r = await api(`/api/leads/${id}/regenerate`, { method: 'POST' });
+        freshDraftsPending = true;
+        const n = (r.warnings || []).length;
+        toast(n ? `New draft ready. ${n} check(s) to review.` : 'New draft ready.');
+    } catch (e) {
+        toast(e.message, true);
+    } finally {
+        await loadQueue();
+        freshDraftsPending = false;
+    }
 }
 
 async function sendEmailAction(id, card, btn) {
