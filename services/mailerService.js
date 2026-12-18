@@ -233,7 +233,7 @@ function mailStatus() {
 async function sentToday() {
     const r = await db.get(
         `SELECT COUNT(*)::int AS c FROM outreach_logs
-     WHERE channel = 'email' AND status = 'sent' AND created_at::date = CURRENT_DATE`
+     WHERE channel IN ('email', 'email_followup') AND status = 'sent' AND created_at::date = CURRENT_DATE`
     );
     return r ? r.c : 0;
 }
@@ -307,6 +307,7 @@ async function runJob(leadId, log) {
         await setStatus(leadId, 'sent');
         await logOutreach(leadId, 'sent', `Sent to ${to} via ${via}`);
         log(`Sent email to ${to} (${lead.name}) via ${via}`);
+        await scheduleFollowupFor(leadId).catch((e) => log(`Follow-up scheduling skipped: ${redact(e.message)}`));
     } catch (e) {
         const msg = redact(e.message);
         await setStatus(leadId, 'failed');
@@ -339,4 +340,94 @@ function isQueued(leadId) {
     return pendingLeads.has(Number(leadId));
 }
 
-module.exports = { enqueueEmail, sentToday, isDryRun, mailStatus, isQueued, alreadySent };
+// ---------- Follow-ups ----------
+// Follow-ups are scheduled only for campaigns with followup_enabled = true, and only for emails sent
+// after that setting is on. Their state lives on the original email's outreach_logs row.
+const pendingFollowups = new Set(); // outreach_logs ids with a follow-up waiting to send
+
+// Sets the Day 3 follow-up on a freshly sent initial email, if the campaign has follow-ups on.
+async function scheduleFollowupFor(leadId) {
+    await db.run(
+        `UPDATE outreach_logs ol
+            SET followup_step = 0, next_followup_at = NOW() + INTERVAL '3 days'
+           FROM leads l, campaigns c
+          WHERE l.id = ol.lead_id AND c.id = l.campaign_id
+            AND ol.lead_id = $1 AND ol.channel = 'email' AND ol.status = 'sent'
+            AND ol.next_followup_at IS NULL AND c.followup_enabled = true`,
+        [leadId]
+    );
+}
+
+async function runFollowupJob({ logId, leadId, step, subject, body }, log) {
+    const lead = await db.get('SELECT * FROM leads WHERE id = $1', [leadId]);
+    const row = await db.get('SELECT followup_step FROM outreach_logs WHERE id = $1', [logId]);
+    // Stop if the state changed while this job waited, so a follow-up never goes out twice.
+    if (!lead || !row || row.followup_step !== step - 1) return;
+    if (['replied', 'skipped'].includes(lead.status)) {
+        return log(`Skipped follow-up for ${lead.name}: lead is ${lead.status}`);
+    }
+
+    const to = parseEmails(lead)[0];
+    if (!to) return;
+
+    if ((await sentToday()) >= dailyLimit()) {
+        return log(`Daily limit reached. Follow-up for ${lead.name} waits for tomorrow.`);
+    }
+    if (isDryRun()) {
+        return log(`[DRY RUN] Simulated follow-up ${step} to ${to} (${lead.name})`);
+    }
+
+    if (lastSentAt) {
+        const wait = randomDelayMs();
+        log(`Waiting ${Math.round(wait / 1000)}s before next send to protect deliverability…`);
+        await sleep(wait);
+    }
+
+    try {
+        const via = await sendEmail({ to, subject, text: body });
+        lastSentAt = Date.now();
+        await db.run(
+            `INSERT INTO outreach_logs (lead_id, channel, status, detail) VALUES ($1, 'email_followup', 'sent', $2)`,
+            [leadId, redact(`Follow-up ${step} to ${to} via ${via}`)]
+        );
+        // Step 1 is due 7 days after the original send. Step 2 is the last one, so nothing is scheduled after it.
+        await db.run(
+            `UPDATE outreach_logs
+                SET followup_step = $1,
+                    next_followup_at = CASE WHEN $1 = 1 THEN created_at + INTERVAL '7 days' ELSE NULL END
+              WHERE id = $2`,
+            [step, logId]
+        );
+        log(`Sent follow-up ${step} to ${to} (${lead.name}) via ${via}`);
+    } catch (e) {
+        const msg = redact(e.message);
+        await db.run(`UPDATE outreach_logs SET next_followup_at = NOW() + INTERVAL '1 hour' WHERE id = $1`, [logId]);
+        log(`Follow-up to ${to} failed: ${msg}. Retrying in an hour.`);
+    }
+}
+
+// Queues a follow-up. Returns false if one is already waiting for this email.
+function enqueueFollowup(job, log = () => { }) {
+    if (pendingFollowups.has(job.logId)) return false;
+    pendingFollowups.add(job.logId);
+    chain = chain
+        .then(() => runFollowupJob(job, log))
+        .catch((e) => log(`Mailer error: ${redact(e.message)}`))
+        .finally(() => pendingFollowups.delete(job.logId));
+    return true;
+}
+
+function isFollowupQueued(logId) {
+    return pendingFollowups.has(Number(logId));
+}
+
+module.exports = {
+    enqueueEmail,
+    sentToday,
+    isDryRun,
+    mailStatus,
+    isQueued,
+    alreadySent,
+    enqueueFollowup,
+    isFollowupQueued,
+};

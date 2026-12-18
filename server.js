@@ -1,4 +1,5 @@
 require('dotenv').config();
+const crypto = require('crypto');
 const express = require('express');
 const path = require('path');
 const db = require('./db/database');
@@ -6,6 +7,7 @@ const places = require('./services/placesService');
 const scraper = require('./services/scraperService');
 const llm = require('./services/llmService');
 const mailer = require('./services/mailerService');
+const autopilot = require('./services/autopilotService');
 const { isScrapableWebsite, checkPlace, skipLogLine, hasContact } = require('./services/leadFilters');
 const {
     MAX_PITCH_RULES,
@@ -53,8 +55,42 @@ const parse = (s, fallback) => {
     }
 };
 const campaignOut = (c) =>
-    c ? { ...c, pitch_rules: c.pitch_rules || '', icp: parse(c.icp_json, null), queries: parse(c.queries_json, []) } : null;
+    c
+        ? {
+            ...c,
+            pitch_rules: c.pitch_rules || '',
+            autopilot_enabled: !!c.autopilot_enabled,
+            followup_enabled: !!c.followup_enabled,
+            daily_email_cap: c.daily_email_cap ?? 15,
+            icp: parse(c.icp_json, null),
+            queries: parse(c.queries_json, []),
+        }
+        : null;
 const leadOut = (l) => (l ? { ...l, emails: parse(l.emails, []) } : null);
+
+// Autopilot and follow-up settings. Omitted fields keep their saved values.
+function parseCampaignSettings(b, existing) {
+    const flag = (v, fallback) => {
+        if (v === undefined || v === null || v === '') return fallback;
+        return v === true || v === 'true' || v === 1 || v === '1';
+    };
+    let cap = existing?.daily_email_cap ?? 15;
+    if (b.daily_email_cap !== undefined && b.daily_email_cap !== null && b.daily_email_cap !== '') {
+        const n = Number(b.daily_email_cap);
+        if (!Number.isInteger(n) || n < 1 || n > 50) {
+            return { ok: false, error: 'Daily email cap must be a whole number from 1 to 50.' };
+        }
+        cap = n;
+    }
+    return {
+        ok: true,
+        value: {
+            autopilot_enabled: flag(b.autopilot_enabled, !!existing?.autopilot_enabled),
+            followup_enabled: flag(b.followup_enabled, !!existing?.followup_enabled),
+            daily_email_cap: cap,
+        },
+    };
+}
 
 async function getCampaign(id) {
     return campaignOut(await db.get('SELECT * FROM campaigns WHERE id = $1', [id]));
@@ -91,10 +127,24 @@ app.post('/api/campaigns', wrap(async (req, res) => {
     const pitch = validatePitchRulesInput(b.pitch_rules ?? b.pitchRules);
     if (!pitch.ok) return res.status(400).json({ error: pitch.error });
 
+    const settings = parseCampaignSettings(b, null);
+    if (!settings.ok) return res.status(400).json({ error: settings.error });
+
     const row = await db.get(
-        `INSERT INTO campaigns (name, product_url, description, region, goal, pitch_rules)
-         VALUES ($1, $2, $3, $4, $5, $6) RETURNING id`,
-        [b.name, b.product_url || '', b.description || '', b.region || '', b.goal || '', pitch.value]
+        `INSERT INTO campaigns (name, product_url, description, region, goal, pitch_rules,
+                                autopilot_enabled, followup_enabled, daily_email_cap)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING id`,
+        [
+            b.name,
+            b.product_url || '',
+            b.description || '',
+            b.region || '',
+            b.goal || '',
+            pitch.value,
+            settings.value.autopilot_enabled,
+            settings.value.followup_enabled,
+            settings.value.daily_email_cap,
+        ]
     );
     res.json(await getCampaign(row.id));
 }));
@@ -115,9 +165,25 @@ app.put('/api/campaigns/:id', wrap(async (req, res) => {
         pitchValue = pitch.value;
     }
 
+    const settings = parseCampaignSettings(b, existing);
+    if (!settings.ok) return res.status(400).json({ error: settings.error });
+
     await db.run(
-        `UPDATE campaigns SET name=$1, product_url=$2, description=$3, region=$4, goal=$5, pitch_rules=$6 WHERE id=$7`,
-        [b.name, b.product_url || '', b.description || '', b.region || '', b.goal || '', pitchValue, req.params.id]
+        `UPDATE campaigns SET name=$1, product_url=$2, description=$3, region=$4, goal=$5, pitch_rules=$6,
+                autopilot_enabled=$7, followup_enabled=$8, daily_email_cap=$9
+         WHERE id=$10`,
+        [
+            b.name,
+            b.product_url || '',
+            b.description || '',
+            b.region || '',
+            b.goal || '',
+            pitchValue,
+            settings.value.autopilot_enabled,
+            settings.value.followup_enabled,
+            settings.value.daily_email_cap,
+            req.params.id,
+        ]
     );
     res.json(await getCampaign(req.params.id));
 }));
@@ -601,7 +667,29 @@ app.get('/api/config', wrap(async (req, res) => {
         database: 'postgres',
         defaultPitchRules: DEFAULT_PITCH_RULES,
         pitchRulesMaxLength: MAX_PITCH_RULES,
+        cronConfigured: !!process.env.CRON_SECRET,
+        autopilotGlobalDailyCap: Math.max(1, Number(process.env.AUTOPILOT_GLOBAL_DAILY_CAP || 25)),
     });
+}));
+
+// ---------- Health and cron ----------
+app.get('/api/health', (req, res) => res.json({ ok: true }));
+
+// Compares the secret in constant time. Returns false when CRON_SECRET is not set.
+function cronAuthorized(req) {
+    const expected = process.env.CRON_SECRET || '';
+    if (!expected) return false;
+    const given = req.headers['x-cron-secret'] || req.query.secret;
+    if (typeof given !== 'string' || !given) return false;
+    const a = Buffer.from(given);
+    const b = Buffer.from(expected);
+    return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
+app.post('/api/cron/run', wrap(async (req, res) => {
+    if (!cronAuthorized(req)) return res.status(401).json({ error: 'Unauthorized' });
+    const summary = await autopilot.runAutopilotCycle();
+    res.json(summary);
 }));
 
 // Final error handler. Must come after all routes.

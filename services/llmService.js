@@ -1,5 +1,5 @@
 const axios = require('axios');
-const { buildDraftPrompt, validateDraftAgainstRules } = require('./outreachPrompt');
+const { buildDraftPrompt, buildFollowupPrompt, validateDraftAgainstRules } = require('./outreachPrompt');
 
 // ---------- Key pool ----------
 // Collects PREFIX_KEY_1..N (numbered) plus a single fallback variable.
@@ -209,4 +209,15 @@ async function draftOutreach({ icp, campaign, lead, siteSummary }) {
     return validateDraftAgainstRules(draft, pitchRules);
 }
 
-module.exports = { analyzeICP, draftOutreach, availableProviders };
+// Short follow-up body with the same formatting and link checks as outreach drafts.
+async function draftFollowup({ campaign, lead, step, originalSubject, originalBody }) {
+    const { system, user, pitchRules } = buildFollowupPrompt({ campaign, lead, step, originalSubject, originalBody });
+    const r = await completeJSON(system, user);
+    const cleaned = validateDraftAgainstRules(
+        { emailSubject: '', emailBody: String(r.emailBody || ''), whatsappMessage: '' },
+        pitchRules
+    );
+    return { emailBody: cleaned.emailBody, warnings: cleaned.warnings };
+}
+
+module.exports = { analyzeICP, draftOutreach, draftFollowup, availableProviders };

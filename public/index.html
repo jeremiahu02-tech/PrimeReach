@@ -50,6 +50,21 @@
             <span class="hint">Include URLs or write Required: "exact phrase" to check drafts.</span>
           </div>
 
+          <div class="automation-block" style="margin-top:12px">
+            <span class="hint"><strong>Automation</strong></span>
+            <label style="display:flex;gap:8px;align-items:center;margin:8px 0">
+              <input id="cAutopilot" type="checkbox" style="width:auto;margin:0" />
+              Autopilot: auto-find &amp; send emails daily
+            </label>
+            <label style="display:flex;gap:8px;align-items:center;margin:8px 0">
+              <input id="cFollowup" type="checkbox" style="width:auto;margin:0" />
+              Auto follow-ups (Day 3 &amp; Day 7)
+            </label>
+            <label>Daily email cap (max 50)
+              <input id="cDailyCap" type="number" min="1" max="50" step="1" value="15" style="max-width:140px" />
+            </label>
+          </div>
+
           <div class="row" style="margin-top:12px">
             <button id="btnSaveCampaign" class="primary">Save campaign</button>
             <button id="btnNewCampaign">New</button>

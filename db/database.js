@@ -50,6 +50,10 @@ const SCHEMA = [
   )`,
   // Upgrades campaigns tables created before pitch rules existed. Existing rows are kept.
   `ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS pitch_rules TEXT`,
+  // Autopilot and follow-up settings. Existing rows get the defaults and are otherwise untouched.
+  `ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS autopilot_enabled BOOLEAN DEFAULT false`,
+  `ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS followup_enabled BOOLEAN DEFAULT false`,
+  `ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS daily_email_cap INTEGER DEFAULT 15`,
   `CREATE TABLE IF NOT EXISTS leads (
     id               SERIAL PRIMARY KEY,
     campaign_id      INTEGER NOT NULL REFERENCES campaigns(id) ON DELETE CASCADE,
@@ -78,10 +82,15 @@ const SCHEMA = [
     detail      TEXT,
     created_at  TIMESTAMPTZ DEFAULT NOW()
   )`,
+  // Follow-up state lives on the outreach_logs row of the original email.
+  `ALTER TABLE outreach_logs ADD COLUMN IF NOT EXISTS followup_step INTEGER DEFAULT 0`,
+  `ALTER TABLE outreach_logs ADD COLUMN IF NOT EXISTS next_followup_at TIMESTAMPTZ`,
   `CREATE INDEX IF NOT EXISTS idx_leads_campaign_status ON leads(campaign_id, status)`,
   `CREATE INDEX IF NOT EXISTS idx_logs_created ON outreach_logs(created_at)`,
   // Added for the Approval Queue, which looks up each lead's channel history.
   `CREATE INDEX IF NOT EXISTS idx_logs_lead_channel ON outreach_logs(lead_id, channel)`,
+  `CREATE INDEX IF NOT EXISTS idx_logs_followup_due ON outreach_logs(next_followup_at)
+     WHERE channel = 'email' AND status = 'sent'`,
 ];
 
 // Creates tables, adds missing columns, and creates indexes. Safe to run on every start.

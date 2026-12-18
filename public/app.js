@@ -131,6 +131,14 @@ function renderPitch() {
     const saved = (cur?.pitch_rules || '').trim();
     $('#cPitch').value = saved || defaultPitchRules;
     updatePitchCount();
+    renderAutomation();
+}
+
+// Autopilot toggles and cap load with the selected campaign, or defaults for a new one.
+function renderAutomation() {
+    $('#cAutopilot').checked = !!cur?.autopilot_enabled;
+    $('#cFollowup').checked = !!cur?.followup_enabled;
+    $('#cDailyCap').value = cur?.daily_email_cap ?? 15;
 }
 
 function updatePitchCount() {
@@ -209,6 +217,9 @@ $('#btnSaveCampaign').onclick = () =>
             region: $('#cRegion').value.trim(),
             goal: $('#cGoal').value.trim(),
             pitch_rules: pitchForSave(),
+            autopilot_enabled: $('#cAutopilot').checked,
+            followup_enabled: $('#cFollowup').checked,
+            daily_email_cap: Number($('#cDailyCap').value),
         };
         const saved = await api(cur ? `/api/campaigns/${cur.id}` : '/api/campaigns', {
             method: cur ? 'PUT' : 'POST',
