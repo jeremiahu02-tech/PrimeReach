@@ -16,6 +16,7 @@ jobs:
 
       - name: Trigger Autopilot
         run: |
-          curl -sS -X POST --max-time 180 \
+          curl -sS -X POST --max-time 420 \
             -H "x-cron-secret: ${{ secrets.CRON_SECRET }}" \
             "https://primereach-trvw.onrender.com/api/cron/run"
+
