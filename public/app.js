@@ -9,6 +9,8 @@ const WARN_STYLE =
     'display:flex;gap:8px;align-items:flex-start;flex-wrap:wrap;font-size:12px;color:var(--warn);' +
     'background:rgba(245,181,70,0.08);border:1px solid rgba(245,181,70,0.35);border-radius:8px;padding:6px 10px;margin:8px 0';
 const PITCH_MAX = 1200;
+const DEFAULT_TONE = 'direct_founder';
+const TONE_KEYS = ['direct_founder', 'friendly_local', 'bold_witty', 'short_note'];
 
 let campaigns = [];
 let cur = null;
@@ -139,6 +141,7 @@ function renderAutomation() {
     $('#cAutopilot').checked = !!cur?.autopilot_enabled;
     $('#cFollowup').checked = !!cur?.followup_enabled;
     $('#cDailyCap').value = cur?.daily_email_cap ?? 15;
+    setTone(cur?.tone || DEFAULT_TONE);
 }
 
 function updatePitchCount() {
@@ -202,6 +205,18 @@ $('#btnNewCampaign').onclick = () => {
 };
 
 $('#cPitch').oninput = updatePitchCount;
+
+// Tone pills set the hidden cTone field, which is saved with the campaign.
+function setTone(key) {
+    const tone = TONE_KEYS.includes(key) ? key : DEFAULT_TONE;
+    $('#cTone').value = tone;
+    document.querySelectorAll('#cTonePills .pill').forEach((p) => {
+        const on = p.dataset.tone === tone;
+        p.classList.toggle('active', on);
+        p.setAttribute('aria-checked', String(on));
+    });
+}
+document.querySelectorAll('#cTonePills .pill').forEach((p) => (p.onclick = () => setTone(p.dataset.tone)));
 $('#btnResetPitch').onclick = () => {
     $('#cPitch').value = defaultPitchRules;
     updatePitchCount();
@@ -220,6 +235,7 @@ $('#btnSaveCampaign').onclick = () =>
             autopilot_enabled: $('#cAutopilot').checked,
             followup_enabled: $('#cFollowup').checked,
             daily_email_cap: Number($('#cDailyCap').value),
+            tone: $('#cTone').value,
         };
         const saved = await api(cur ? `/api/campaigns/${cur.id}` : '/api/campaigns', {
             method: cur ? 'PUT' : 'POST',
@@ -337,7 +353,7 @@ function renderLeadRows() {
                     ? `<a href="${esc(l.website)}" target="_blank" rel="noopener">${esc(l.website.replace(/^https?:\/\//, '').slice(0, 30))}</a>`
                     : '—';
                 return `<tr class="${muted.trim()}">
-          <td><strong>${esc(l.name)}</strong><br><span class="hint">${esc(l.address)}</span></td>
+          <td><strong>${esc(l.name)}</strong><br><span class="hint">${esc(l.address)}</span>${icebreakerHtml(l)}</td>
           <td>${web}</td>
           <td>${l.emails.length ? esc(l.emails[0]) : '—'}</td>
           <td>${esc(l.phone || '—')}</td>
@@ -447,6 +463,12 @@ function warningHtml(l) {
       </div>`;
 }
 
+// One or two muted lines of the lead's icebreaker. Empty when the lead has none.
+function icebreakerHtml(l) {
+    const text = String(l.icebreaker || '').trim();
+    return text ? `<div class="icebreaker" title="${esc(text)}">${esc(text)}</div>` : '';
+}
+
 function cardHtml(l) {
     const id = String(l.id);
     const busy = emailInFlight.has(id);
@@ -478,6 +500,7 @@ function cardHtml(l) {
     return `
     <div class="card" data-card="${id}">
       <div class="meta"><strong>${esc(l.name)}</strong> · ${esc(l.address || '')}</div>
+      ${icebreakerHtml(l)}
       ${warningHtml(l)}
       ${emailBlock}
       ${waBlock}
@@ -623,6 +646,72 @@ async function loadStats() {
             .join('') || '<tr><td colspan="5" class="hint">No outreach yet.</td></tr>';
 }
 
+// ---------- Mission Control ----------
+// Covers all campaigns. Refreshes every few seconds and redraws the feed only when it changed.
+let missionSig = '';
+const FUNNEL_STEPS = [
+    ['discovered', 'Discovered'],
+    ['drafted', 'Drafted'],
+    ['sent', 'Sent'],
+    ['followups', 'Follow-ups'],
+    ['replied', 'Replied'],
+];
+
+async function loadMission() {
+    const d = await api('/api/stats/dashboard').catch(() => null);
+    if (!d) return;
+    renderStreak(d.streakDays, d.todaySent);
+    renderFunnel(d.funnel);
+    renderFeed(d.feed);
+}
+
+function renderStreak(days, todaySent) {
+    const badge = $('#streakBadge');
+    badge.textContent = days > 0 ? `🔥 ${days}-day streak` : 'No streak yet';
+    badge.classList.toggle('active', days > 0);
+    $('#todaySent').textContent = `${todaySent} sent today`;
+}
+
+// Bars are relative to discovered leads, so each stage reads as a share of the top of the funnel.
+function renderFunnel(f) {
+    const top = Math.max(f.discovered || 0, 1);
+    $('#funnel').innerHTML = FUNNEL_STEPS.map(([key, label]) => {
+        const n = f[key] || 0;
+        const pct = Math.min(100, Math.round((n / top) * 100));
+        return `<div class="funnel-step">
+          <div class="n">${n}</div>
+          <div class="l">${label}</div>
+          <div class="bar"><span style="width:${pct}%"></span></div>
+        </div>`;
+    }).join('');
+}
+
+function feedLine(item) {
+    const when = new Date(item.createdAt).toLocaleString([], {
+        month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit',
+    });
+    const channel = item.followupStep > 0 ? `follow-up ${item.followupStep}` : String(item.channel || '').replace(/_/g, ' ');
+    const detail = item.detail ? `<span class="hint feed-detail">${esc(item.detail)}</span>` : '';
+    const statusClass = item.status === 'dry_run' ? 'drafted' : item.status;
+    return `<li class="feed-item">
+      <span class="feed-time">${esc(when)}</span>
+      <span class="feed-body"><strong>${esc(item.leadName || 'Unknown lead')}</strong> · ${esc(channel)}${detail}</span>
+      <span class="status ${esc(statusClass)}">${esc(item.status)}</span>
+    </li>`;
+}
+
+function renderFeed(items) {
+    const sig = JSON.stringify(items.map((i) => [i.id, i.status]));
+    if (sig === missionSig) return;
+    missionSig = sig;
+    $('#feedCount').textContent = `${items.length}`;
+    $('#feed').innerHTML =
+        items.map(feedLine).join('') ||
+        '<li class="hint feed-empty">No actions yet. Send an email or open WhatsApp to see them here.</li>';
+}
+
 // ---------- Boot ----------
 loadConfig().catch(() => { });
+loadMission();
+setInterval(loadMission, 5000);
 loadCampaigns();

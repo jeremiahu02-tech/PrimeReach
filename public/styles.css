@@ -497,6 +497,167 @@ td a {
   border-color: var(--err);
 }
 
+/* ---------- Mission Control ---------- */
+.mission {
+  margin-bottom: 16px;
+}
+
+.mission-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+
+.streak-badge {
+  font-size: 12px;
+  padding: 3px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--panel-2);
+  color: var(--muted);
+}
+
+.streak-badge.active {
+  color: var(--warn);
+  border-color: var(--warn);
+}
+
+.funnel {
+  display: grid;
+  gap: 10px;
+  grid-template-columns: repeat(auto-fit, minmax(130px, 1fr));
+  margin-bottom: 14px;
+}
+
+.funnel-step {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 10px 12px;
+}
+
+.funnel-step .n {
+  font-size: 20px;
+  font-weight: 700;
+}
+
+.funnel-step .l {
+  color: var(--muted);
+  font-size: 12px;
+  margin-bottom: 8px;
+}
+
+.funnel-step .bar {
+  height: 4px;
+  background: var(--panel-2);
+  border-radius: 999px;
+  overflow: hidden;
+}
+
+.funnel-step .bar span {
+  display: block;
+  height: 100%;
+  background: var(--accent);
+  border-radius: 999px;
+  transition: width 0.3s;
+}
+
+.feed-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding-bottom: 6px;
+  margin-bottom: 6px;
+  border-bottom: 1px solid var(--border);
+}
+
+.feed {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  max-height: 220px;
+  overflow-y: auto;
+}
+
+.feed-item {
+  display: grid;
+  grid-template-columns: 110px 1fr auto;
+  gap: 10px;
+  align-items: start;
+  padding: 7px 2px;
+  border-bottom: 1px dashed var(--border);
+  font-size: 13px;
+}
+
+.feed-time {
+  color: var(--muted);
+  font-size: 11px;
+  white-space: nowrap;
+  padding-top: 2px;
+}
+
+.feed-body {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.feed-detail {
+  display: block;
+  font-size: 11px;
+  margin-top: 2px;
+}
+
+.feed-empty {
+  padding: 8px 2px;
+}
+
+/* ---------- Tone / persona pills ---------- */
+.tone-block .pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.pill {
+  border-radius: 999px;
+  padding: 5px 12px;
+  font-size: 12px;
+  background: var(--bg);
+  color: var(--muted);
+}
+
+.pill.active {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+}
+
+/* ---------- Icebreaker preview on lead cards ---------- */
+.icebreaker {
+  color: var(--muted);
+  font-size: 12px;
+  font-style: italic;
+  margin-top: 4px;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+@media (max-width: 760px) {
+  .feed-item {
+    grid-template-columns: 1fr auto;
+  }
+
+  .feed-time {
+    grid-column: 1 / -1;
+  }
+}
+
 @media (max-width: 760px) {
   main {
     padding: 12px;

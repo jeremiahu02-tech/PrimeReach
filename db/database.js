@@ -54,6 +54,8 @@ const SCHEMA = [
   `ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS autopilot_enabled BOOLEAN DEFAULT false`,
   `ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS followup_enabled BOOLEAN DEFAULT false`,
   `ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS daily_email_cap INTEGER DEFAULT 15`,
+  // Tone preset for drafts. Existing campaigns get the default.
+  `ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS tone TEXT DEFAULT 'direct_founder'`,
   `CREATE TABLE IF NOT EXISTS leads (
     id               SERIAL PRIMARY KEY,
     campaign_id      INTEGER NOT NULL REFERENCES campaigns(id) ON DELETE CASCADE,
@@ -74,6 +76,8 @@ const SCHEMA = [
     created_at       TIMESTAMPTZ DEFAULT NOW(),
     UNIQUE (campaign_id, place_id)
   )`,
+  // Hook text shown on lead cards. Null means the UI falls back to a summary excerpt.
+  `ALTER TABLE leads ADD COLUMN IF NOT EXISTS icebreaker TEXT`,
   `CREATE TABLE IF NOT EXISTS outreach_logs (
     id          SERIAL PRIMARY KEY,
     lead_id     INTEGER REFERENCES leads(id) ON DELETE CASCADE,

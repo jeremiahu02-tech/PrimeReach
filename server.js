@@ -15,6 +15,7 @@ const {
     validatePitchRulesInput,
     effectivePitchRules,
     findWarnings,
+    TONE_PRESETS,
 } = require('./services/outreachPrompt');
 
 const app = express();
@@ -30,6 +31,12 @@ const LEAD_STATUSES = ['new', 'enriched', 'drafted', 'approved', 'sent', 'failed
 // Leads in these statuses can appear in the Approval Queue. Each channel leaves the
 // queue once it is documented in outreach_logs, so status alone never hides a lead.
 const QUEUE_STATUSES = ['drafted', 'approved', 'sent', 'failed'];
+
+// Tone presets: only the four known keys are accepted. New campaigns default to direct_founder.
+const DEFAULT_TONE = 'direct_founder';
+const isTone = (key) => typeof key === 'string' && Object.prototype.hasOwnProperty.call(TONE_PRESETS, key);
+// Lead hook: the saved icebreaker, or the first 180 characters of the site summary.
+const icebreakerFallback = (summary) => (summary ? String(summary).trim().slice(0, 180) : null);
 
 const logs = {};
 const activeRuns = new Map(); // campaignId -> { stopRequested }
@@ -62,11 +69,13 @@ const campaignOut = (c) =>
             autopilot_enabled: !!c.autopilot_enabled,
             followup_enabled: !!c.followup_enabled,
             daily_email_cap: c.daily_email_cap ?? 15,
+            tone: isTone(c.tone) ? c.tone : DEFAULT_TONE,
             icp: parse(c.icp_json, null),
             queries: parse(c.queries_json, []),
         }
         : null;
-const leadOut = (l) => (l ? { ...l, emails: parse(l.emails, []) } : null);
+const leadOut = (l) =>
+    l ? { ...l, emails: parse(l.emails, []), icebreaker: l.icebreaker || icebreakerFallback(l.summary) } : null;
 
 // Autopilot and follow-up settings. Omitted fields keep their saved values.
 function parseCampaignSettings(b, existing) {
@@ -82,12 +91,21 @@ function parseCampaignSettings(b, existing) {
         }
         cap = n;
     }
+    // Omitted tone keeps the saved value on update, and falls back to the default on create.
+    let tone = isTone(existing?.tone) ? existing.tone : DEFAULT_TONE;
+    if (b.tone !== undefined && b.tone !== null && b.tone !== '') {
+        if (!isTone(b.tone)) {
+            return { ok: false, error: `Tone must be one of: ${Object.keys(TONE_PRESETS).join(', ')}.` };
+        }
+        tone = b.tone;
+    }
     return {
         ok: true,
         value: {
             autopilot_enabled: flag(b.autopilot_enabled, !!existing?.autopilot_enabled),
             followup_enabled: flag(b.followup_enabled, !!existing?.followup_enabled),
             daily_email_cap: cap,
+            tone,
         },
     };
 }
@@ -132,8 +150,8 @@ app.post('/api/campaigns', wrap(async (req, res) => {
 
     const row = await db.get(
         `INSERT INTO campaigns (name, product_url, description, region, goal, pitch_rules,
-                                autopilot_enabled, followup_enabled, daily_email_cap)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING id`,
+                                autopilot_enabled, followup_enabled, daily_email_cap, tone)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING id`,
         [
             b.name,
             b.product_url || '',
@@ -144,6 +162,7 @@ app.post('/api/campaigns', wrap(async (req, res) => {
             settings.value.autopilot_enabled,
             settings.value.followup_enabled,
             settings.value.daily_email_cap,
+            settings.value.tone,
         ]
     );
     res.json(await getCampaign(row.id));
@@ -170,8 +189,8 @@ app.put('/api/campaigns/:id', wrap(async (req, res) => {
 
     await db.run(
         `UPDATE campaigns SET name=$1, product_url=$2, description=$3, region=$4, goal=$5, pitch_rules=$6,
-                autopilot_enabled=$7, followup_enabled=$8, daily_email_cap=$9
-         WHERE id=$10`,
+                autopilot_enabled=$7, followup_enabled=$8, daily_email_cap=$9, tone=$10
+         WHERE id=$11`,
         [
             b.name,
             b.product_url || '',
@@ -182,6 +201,7 @@ app.put('/api/campaigns/:id', wrap(async (req, res) => {
             settings.value.autopilot_enabled,
             settings.value.followup_enabled,
             settings.value.daily_email_cap,
+            settings.value.tone,
             req.params.id,
         ]
     );
@@ -651,6 +671,65 @@ app.get('/api/campaigns/:id/stats', wrap(async (req, res) => {
         [req.params.id]
     );
     res.json({ byStatus, history });
+}));
+
+// ---------- Mission Control dashboard (all campaigns, read-only) ----------
+// Streaks and "today" use calendar dates in the database session, matching mailerService.sentToday().
+const shiftDay = (ymd, delta) => {
+    const d = new Date(`${ymd}T00:00:00Z`);
+    d.setUTCDate(d.getUTCDate() + delta);
+    return d.toISOString().slice(0, 10);
+};
+
+// Consecutive sent days ending today or yesterday. A quiet morning does not break the streak.
+function streakEndingNear(sentDays, today) {
+    const days = new Set(sentDays);
+    let cursor = days.has(today) ? today : shiftDay(today, -1);
+    let n = 0;
+    while (days.has(cursor)) {
+        n++;
+        cursor = shiftDay(cursor, -1);
+    }
+    return n;
+}
+
+app.get('/api/stats/dashboard', wrap(async (req, res) => {
+    const f = await db.get(
+        `SELECT
+           (SELECT COUNT(*)::int FROM leads) AS discovered,
+           (SELECT COUNT(*)::int FROM leads WHERE email_body IS NOT NULL OR whatsapp_message IS NOT NULL) AS drafted,
+           (SELECT COUNT(DISTINCT lead_id)::int FROM outreach_logs WHERE channel = 'email' AND status = 'sent') AS sent,
+           (SELECT COUNT(DISTINCT lead_id)::int FROM outreach_logs WHERE channel = 'email_followup' AND status = 'sent') AS followups,
+           (SELECT COUNT(*)::int FROM leads WHERE status = 'replied') AS replied`
+    );
+    const today = await db.get('SELECT CURRENT_DATE::text AS today');
+    const sentDays = await db.all(
+        `SELECT DISTINCT created_at::date::text AS day FROM outreach_logs WHERE status = 'sent'`
+    );
+    const todaySent = await db.get(
+        `SELECT COUNT(*)::int AS c FROM outreach_logs
+         WHERE channel IN ('email', 'email_followup') AND status = 'sent' AND created_at::date = CURRENT_DATE`
+    );
+    const feed = await db.all(
+        `SELECT ol.id, l.name AS "leadName", ol.channel, ol.status, ol.detail,
+                ol.followup_step AS "followupStep", ol.created_at AS "createdAt"
+         FROM outreach_logs ol
+         LEFT JOIN leads l ON l.id = ol.lead_id
+         ORDER BY ol.created_at DESC, ol.id DESC
+         LIMIT 15`
+    );
+    res.json({
+        funnel: {
+            discovered: f.discovered,
+            drafted: f.drafted,
+            sent: f.sent,
+            followups: f.followups,
+            replied: f.replied,
+        },
+        streakDays: streakEndingNear(sentDays.map((r) => r.day), today.today),
+        todaySent: todaySent.c,
+        feed,
+    });
 }));
 
 app.get('/api/config', wrap(async (req, res) => {

@@ -25,6 +25,23 @@
   </nav>
 
   <main>
+    <!-- Mission Control: streak, funnel, and live feed across all campaigns. Refreshes every few seconds. -->
+    <section id="missionControl" class="card mission">
+      <div class="mission-head">
+        <div class="row wrap">
+          <h3>Mission Control</h3>
+          <span id="streakBadge" class="streak-badge">No streak yet</span>
+          <span id="todaySent" class="hint"></span>
+        </div>
+      </div>
+      <div id="funnel" class="funnel"></div>
+      <div class="feed-head">
+        <span class="hint"><strong>Live Mission Feed</strong></span>
+        <span id="feedCount" class="count-badge">0</span>
+      </div>
+      <ol id="feed" class="feed"></ol>
+    </section>
+
     <!-- Campaigns & ICP -->
     <section id="tab-campaigns" class="tab">
       <div class="grid two">
@@ -35,6 +52,17 @@
           <label>Short description <textarea id="cDesc" rows="3"></textarea></label>
           <label>Target region <input id="cRegion" placeholder="Ibadan, Nigeria" /></label>
           <label>Outbound goal <input id="cGoal" placeholder="Sell shop management software" /></label>
+
+          <div class="tone-block" style="margin-top:12px">
+            <span class="hint"><strong>Tone / persona</strong></span>
+            <div id="cTonePills" class="pills" role="radiogroup" aria-label="Tone or persona">
+              <button type="button" class="pill active" data-tone="direct_founder" role="radio" aria-checked="true">Direct Founder</button>
+              <button type="button" class="pill" data-tone="friendly_local" role="radio" aria-checked="false">Friendly Local</button>
+              <button type="button" class="pill" data-tone="bold_witty" role="radio" aria-checked="false">Bold &amp; Witty</button>
+              <button type="button" class="pill" data-tone="short_note" role="radio" aria-checked="false">Short 2-Sentence</button>
+            </div>
+            <input id="cTone" type="hidden" value="direct_founder" />
+          </div>
 
           <div class="pitch-block" style="margin-top:12px">
             <div class="row between">

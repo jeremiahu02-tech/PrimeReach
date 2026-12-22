@@ -6,6 +6,15 @@
 
 const MAX_PITCH_RULES = 1200;
 
+// Tone presets. The chosen line goes first in the style rules, inside <user_pitch_rules>.
+// Like the campaign rules, it is style only and never changes the locked system prompts.
+const TONE_PRESETS = {
+    direct_founder: 'Direct Founder voice: crisp, confident, straight to the point, no fluff.',
+    friendly_local: 'Friendly Local voice: warm, neighborly, conversational, easygoing.',
+    bold_witty: 'Bold & Witty voice: clever opening hook, light humor, memorable, still respectful.',
+    short_note: 'Short 2-Sentence voice: ultra-brief, respectful of their time, 2 tight sentences plus a quick question.',
+};
+
 const DEFAULT_PITCH_RULES = [
     'Introduce yourself honestly in the first sentence with your real name and role (for example, the founder or the team behind the product), and mention the business by name.',
     'Never claim or imply that you watched, visited, or analyzed how their business runs internally, and never claim to own or run their type of business.',
@@ -70,9 +79,14 @@ function validatePitchRulesInput(raw) {
     return { ok: true, value: sanitizePitchRules(trimmed) };
 }
 
-// Campaign rules if set, otherwise the neutral default.
+// Tone line first (when the campaign has a known tone), then the campaign rules or the neutral default.
+// The total stays within MAX_PITCH_RULES, so the rules are trimmed to make room for the tone line.
 function effectivePitchRules(campaign) {
-    return sanitizePitchRules(campaign?.pitch_rules) || DEFAULT_PITCH_RULES;
+    const base = sanitizePitchRules(campaign?.pitch_rules) || DEFAULT_PITCH_RULES;
+    const tone = Object.prototype.hasOwnProperty.call(TONE_PRESETS, campaign?.tone) ? TONE_PRESETS[campaign.tone] : '';
+    if (!tone) return base;
+    const room = Math.max(0, MAX_PITCH_RULES - tone.length - 1);
+    return `${tone}\n${base.slice(0, room)}`.trimEnd();
 }
 
 // Strips tag-like text from prospect data so website content cannot close our delimiters.
@@ -221,6 +235,7 @@ function validateDraftAgainstRules(draft, pitchRules) {
 
 module.exports = {
     MAX_PITCH_RULES,
+    TONE_PRESETS,
     DEFAULT_PITCH_RULES,
     SYSTEM_PROMPT,
     sanitizePitchRules,
